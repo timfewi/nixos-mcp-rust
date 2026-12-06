@@ -13,5 +13,6 @@ pub mod nixvim;
 pub mod noogle;
 pub mod nur;
 pub mod nvf;
+pub mod options;
 pub mod store;
 pub mod wiki;

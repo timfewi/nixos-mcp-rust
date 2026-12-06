@@ -5,6 +5,7 @@
 //! Caches in [`crate::App`] hold upstream catalogues, never client state.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use rmcp::ErrorData;
@@ -20,7 +21,7 @@ use serde_json::Value;
 
 use crate::App;
 use crate::caches::HtmlSource::{Darwin, HomeManager};
-use crate::config::{DEFAULT_LINE_LIMIT, KNOWN_SOURCES, MAX_LINE_LIMIT, VERSION};
+use crate::config::{DEFAULT_LINE_LIMIT, MAX_LINE_LIMIT, VERSION};
 use crate::sources::base::{browse_options, info_html_options, list_channels, search_html_options, stats_html_options};
 use crate::sources::flake_inputs::{
     flake_inputs_list, flake_inputs_lock, flake_inputs_ls, flake_inputs_read, pinned_info,
@@ -42,7 +43,8 @@ use crate::sources::nvf::{browse_nvf, info_nvf, search_nvf, stats_nvf};
 use crate::sources::store::{store_ls, store_read};
 use crate::sources::wiki::{info_wiki, search_wiki};
 use crate::sources::{locate, nur};
-use crate::text::{err, error, str_of};
+use crate::text::str_of;
+use crate::tool_error::{ToolError, ToolResult, err, error};
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 const NIX_DESCRIPTION: &str = include_str!("nix_tool.md");
@@ -54,12 +56,76 @@ const TOOL_LIST_TTL_MS: u64 = 86_400_000;
 
 const SUPPORTED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
 
-fn default_source() -> String {
-    "nixos".to_owned()
+macro_rules! tool_values {
+    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+        pub enum $name {
+            $(#[serde(rename = $value)] $variant),+
+        }
+
+        impl $name {
+            const VALUES: &[&str] = &[$($value),+];
+
+            fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $value),+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str(self.as_str())
+            }
+        }
+    };
 }
-fn default_type() -> String {
-    "packages".to_owned()
+
+tool_values!(Action {
+    Search => "search",
+    Info => "info",
+    Stats => "stats",
+    Browse => "browse",
+    Channels => "channels",
+    FlakeInputs => "flake-inputs",
+    Cache => "cache",
+    Store => "store",
+});
+
+tool_values!(Source {
+    Nixos => "nixos",
+    HomeManager => "home-manager",
+    Darwin => "darwin",
+    Flakes => "flakes",
+    Flakehub => "flakehub",
+    Nixvim => "nixvim",
+    Nvf => "nvf",
+    Wiki => "wiki",
+    NixDev => "nix-dev",
+    Noogle => "noogle",
+    Nixhub => "nixhub",
+    Microvm => "microvm",
+    FlakeParts => "flake-parts",
+    Nur => "nur",
+    NixLocate => "nix-locate",
+    Pinned => "pinned",
+});
+
+fn default_source() -> Source {
+    Source::Nixos
 }
+
+tool_values!(Kind {
+    Packages => "packages",
+    Options => "options",
+    Programs => "programs",
+    Flakes => "flakes",
+    Package => "package",
+    Option => "option",
+    List => "list",
+    Ls => "ls",
+    Read => "read",
+    Lock => "lock",
+});
+
 fn default_directory() -> String {
     ".".to_owned()
 }
@@ -69,9 +135,7 @@ fn default_input() -> String {
 fn default_version() -> String {
     "latest".to_owned()
 }
-fn default_limit() -> i64 {
-    20
-}
+const DEFAULT_RESULT_LIMIT: i64 = 20;
 fn default_versions_limit() -> i64 {
     10
 }
@@ -89,24 +153,32 @@ fn lenient_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Err
     parsed.ok_or_else(|| serde::de::Error::custom(format!("expected an integer, got {value}")))
 }
 
+fn optional_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Kind>, D::Error> {
+    Kind::deserialize(deserializer).map(Some)
+}
+
+fn optional_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    lenient_int(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NixParams {
-    pub action: String,
+    pub action: Action,
     #[serde(default)]
     pub query: String,
     #[serde(default = "default_source")]
-    pub source: String,
-    #[serde(default = "default_type", rename = "type")]
-    pub kind: String,
+    pub source: Source,
+    #[serde(default, rename = "type", deserialize_with = "optional_kind")]
+    pub kind: Option<Kind>,
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default = "default_directory")]
     pub flake_dir: String,
     #[serde(default = "default_input")]
     pub input: String,
-    #[serde(default = "default_limit", deserialize_with = "lenient_int")]
-    pub limit: i64,
+    #[serde(default, deserialize_with = "optional_int")]
+    pub limit: Option<i64>,
     #[serde(default = "default_version")]
     pub version: String,
     #[serde(default)]
@@ -123,222 +195,187 @@ pub struct NixVersionsParams {
     pub limit: i64,
 }
 
-/// Run blocking filesystem work off the async workers.
-async fn blocking(work: impl FnOnce() -> String + Send + 'static) -> String {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(err)
+fn unsupported(params: &NixParams) -> ToolError {
+    err(format!("Action '{}' is not available for source={}", params.action, params.source))
 }
 
-async fn search(app: &App, params: &NixParams) -> String {
-    let NixParams { query, source, kind, channel, limit, .. } = params;
-    let limit = *limit;
-    let channel = channel.as_deref().unwrap_or("unstable");
-    if query.is_empty() {
-        return err(r#"Query required for search. Example: {"action": "search", "query": "firefox"}"#);
-    }
-    match source.as_str() {
-        "nixos" => {
-            if !["packages", "options", "programs", "flakes"].contains(&kind.as_str()) {
-                return err("For source=nixos, type must be one of: packages, options, programs, flakes. \
-                     Example: {\"action\": \"search\", \"query\": \"nginx\", \"type\": \"options\"}");
-            }
-            search_nixos(app, query, kind, limit, channel).await
-        }
-        "microvm" => module_options::search(app, Microvm, query, limit).await,
-        "flake-parts" => module_options::search(app, FlakeParts, query, limit).await,
-        "nur" => nur::search(app, query, limit as usize).await,
-        "nix-locate" => locate::search(query, limit as usize).await,
-        "home-manager" => search_html_options(app, HomeManager, query, limit).await,
-        "darwin" => search_html_options(app, Darwin, query, limit).await,
-        "flakes" => search_flakes(app, query, limit).await,
-        "flakehub" => search_flakehub(app, query, limit).await,
-        "nixvim" => search_nixvim(app, query, limit).await,
-        "nvf" => search_nvf(app, query, limit).await,
-        "wiki" => search_wiki(app, query, limit).await,
-        "nix-dev" => search_nixdev(app, query, limit).await,
-        "noogle" => search_noogle(app, query, limit).await,
-        "nixhub" => search_nixhub(app, query, limit).await,
-        other => err(format!(
-            "Unknown source: '{other}'. Must be one of: \
-             nixos, home-manager, darwin, flakes, flakehub, nixvim, nvf, wiki, nix-dev, noogle, nixhub, microvm, flake-parts, nur, nix-locate."
-        )),
-    }
-}
-
-async fn info(app: &App, params: &NixParams) -> String {
+async fn search(app: &App, params: &NixParams, limit: i64) -> ToolResult {
     let NixParams { query, source, kind, channel, .. } = params;
     let channel = channel.as_deref().unwrap_or("unstable");
     if query.is_empty() {
-        return err(r#"Name required for info. Example: {"action": "info", "query": "firefox"}"#);
+        return Err(err(r#"Query required for search. Example: {"action": "search", "query": "firefox"}"#));
     }
-    match source.as_str() {
-        "flakes" => {
-            let example = format!(
-                "{{\"action\": \"search\", \"source\": \"flakes\", \"query\": {}}}",
-                Value::from(query.as_str())
-            );
-            err(format!(
-                "action=info is not supported for source=flakes. Use action=search instead. Example: {example}."
-            ))
+    match source {
+        Source::Nixos => {
+            let kind = kind.unwrap_or(Kind::Packages);
+            if !matches!(kind, Kind::Packages | Kind::Options | Kind::Programs | Kind::Flakes) {
+                return Err(err("For NixOS search, type must be packages, options, programs, or flakes"));
+            }
+            search_nixos(app, query, kind.as_str(), limit, channel).await
         }
-        "nixos" => match kind.as_str() {
-            "package" | "packages" => info_nixos(app, query, "package", channel).await,
-            "option" | "options" => info_nixos(app, query, "option", channel).await,
-            _ => err("For source=nixos, type must be 'package' or 'option'. \
-                 Example: {\"action\": \"info\", \"query\": \"services.nginx.enable\", \"type\": \"option\"}"),
-        },
-        "microvm" => module_options::info(app, Microvm, query).await,
-        "flake-parts" => module_options::info(app, FlakeParts, query).await,
-        "nur" => nur::info(app, query).await,
-        "pinned" if params.channel.is_some() => err("Pinned package info uses flake.lock. Omit channel."),
-        "pinned" => pinned_info(&params.flake_dir, &params.input, query, &params.system).await,
-        "home-manager" => info_html_options(app, HomeManager, query).await,
-        "darwin" => info_html_options(app, Darwin, query).await,
-        "flakehub" => info_flakehub(app, query).await,
-        "nixvim" => info_nixvim(app, query).await,
-        "nvf" => info_nvf(app, query).await,
-        "wiki" => info_wiki(app, query).await,
-        "nix-dev" => info_nixdev(app, query).await,
-        "noogle" => info_noogle(app, query).await,
-        "nixhub" => info_nixhub(app, query).await,
-        other => err(format!(
-            "Unknown source: '{other}'. For action=info, must be one of: \
-             nixos, home-manager, darwin, flakehub, nixvim, nvf, wiki, nix-dev, noogle, nixhub, microvm, flake-parts, nur, pinned."
-        )),
+        Source::Microvm => module_options::search(app, Microvm, query, limit).await,
+        Source::FlakeParts => module_options::search(app, FlakeParts, query, limit).await,
+        Source::Nur => nur::search(app, query, limit as usize).await,
+        Source::NixLocate => locate::search(query, limit as usize).await,
+        Source::HomeManager => search_html_options(app, HomeManager, query, limit).await,
+        Source::Darwin => search_html_options(app, Darwin, query, limit).await,
+        Source::Flakes => search_flakes(app, query, limit).await,
+        Source::Flakehub => search_flakehub(app, query, limit).await,
+        Source::Nixvim => search_nixvim(app, query, limit).await,
+        Source::Nvf => search_nvf(app, query, limit).await,
+        Source::Wiki => search_wiki(app, query, limit).await,
+        Source::NixDev => search_nixdev(app, query, limit).await,
+        Source::Noogle => search_noogle(app, query, limit).await,
+        Source::Nixhub => search_nixhub(app, query, limit).await,
+        Source::Pinned => Err(unsupported(params)),
     }
 }
 
-async fn stats(app: &App, params: &NixParams) -> String {
-    match params.source.as_str() {
-        "nixos" => stats_nixos(app, params.channel.as_deref().unwrap_or("unstable")).await,
-        "microvm" => module_options::stats(app, Microvm).await,
-        "flake-parts" => module_options::stats(app, FlakeParts).await,
-        "home-manager" => stats_html_options(app, HomeManager).await,
-        "darwin" => stats_html_options(app, Darwin).await,
-        "flakes" => stats_flakes(app).await,
-        "flakehub" => stats_flakehub(app).await,
-        "nixvim" => stats_nixvim(app).await,
-        "nvf" => stats_nvf(app).await,
-        "noogle" => stats_noogle(app).await,
-        source @ ("wiki" | "nix-dev" | "nixhub") => err(format!("Stats not available for source={source}.")),
-        other => err(format!(
-            "Unknown source: '{other}'. For action=stats, must be one of: \
-             nixos, home-manager, darwin, flakes, flakehub, nixvim, nvf, noogle, microvm, flake-parts."
-        )),
-    }
-}
-
-async fn browse(app: &App, params: &NixParams) -> String {
-    let query = &params.query;
-    match params.source.as_str() {
-        "nixos" => err("action=browse is not for NixOS. To search NixOS options, use: \
-             {\"action\": \"search\", \"query\": \"nginx\", \"type\": \"options\"}. \
-             To get a specific option's details, use: \
-             {\"action\": \"info\", \"query\": \"services.nginx.enable\", \"type\": \"option\"}."),
-        "microvm" => module_options::browse(app, Microvm, query, params.limit).await,
-        "flake-parts" => module_options::browse(app, FlakeParts, query, params.limit).await,
-        "home-manager" => browse_options(app, HomeManager, query).await,
-        "darwin" => browse_options(app, Darwin, query).await,
-        "nixvim" => browse_nixvim(app, query).await,
-        "nvf" => browse_nvf(app, query).await,
-        "noogle" => browse_noogle(app, query).await,
-        _ => err(
-            "action=browse only supports source in: home-manager, darwin, nixvim, nvf, noogle, microvm, flake-parts. \
-             Example: {\"action\": \"browse\", \"query\": \"programs\", \"source\": \"home-manager\"}",
-        ),
-    }
-}
-
-/// `limit` for line-oriented reads: the schema default widens to a useful
-/// window, and nothing exceeds the line cap.
-fn line_limit(limit: i64) -> usize {
-    (if limit == default_limit() { DEFAULT_LINE_LIMIT } else { limit }).min(MAX_LINE_LIMIT) as usize
-}
-
-async fn flake_inputs(params: &NixParams) -> String {
-    let NixParams { query, source, kind, limit, .. } = params;
-    let flake_dir = if KNOWN_SOURCES.contains(&source.as_str()) { &params.flake_dir } else { source.as_str() };
-    // "packages" is accepted as an alias for "list" (the default type).
-    match kind.as_str() {
-        "lock" => flake_inputs_lock(flake_dir, query, *limit as usize).await,
-        "list" | "packages" => flake_inputs_list(flake_dir).await,
-        "ls" if query.is_empty() => err("Query required for ls (input name or input:path)"),
-        "ls" => flake_inputs_ls(flake_dir, query).await,
-        "read" if query.is_empty() => err("Query required for read (input:path format)"),
-        "read" => flake_inputs_read(flake_dir, query, line_limit(*limit)).await,
-        _ => err("Type must be one of: list, ls, read, lock for flake-inputs"),
-    }
-}
-
-async fn store(params: &NixParams) -> String {
-    let NixParams { query, kind, limit, .. } = params;
-    if kind != "ls" && kind != "read" {
-        return err("Type must be one of: ls, read for store. \
-             Example: {\"action\": \"store\", \"type\": \"ls\", \"query\": \"/nix/store/<hash>-<name>\"}");
-    }
+async fn info(app: &App, params: &NixParams) -> ToolResult {
+    let NixParams { query, source, kind, channel, .. } = params;
     if query.is_empty() {
-        return err("Query required for store (absolute /nix/store/ path). \
-             Example: {\"action\": \"store\", \"type\": \"ls\", \"query\": \"/nix/store/<hash>-<name>\"}");
+        return Err(err(r#"Name required for info. Example: {"action": "info", "query": "firefox"}"#));
     }
-    let (query, limit) = (query.clone(), line_limit(*limit));
-    if kind == "ls" {
-        blocking(move || store_ls(&query, limit)).await
-    } else {
-        blocking(move || store_read(&query, limit)).await
+    match source {
+        Source::Flakes => Err(err("action=info is not supported for source=flakes. Use action=search instead.")),
+        Source::Nixos => {
+            let kind = match kind.unwrap_or(Kind::Package) {
+                Kind::Package | Kind::Packages => "package",
+                Kind::Option | Kind::Options => "option",
+                _ => return Err(err("For NixOS info, type must be package or option")),
+            };
+            info_nixos(app, query, kind, channel.as_deref().unwrap_or("unstable")).await
+        }
+        Source::Microvm => module_options::info(app, Microvm, query).await,
+        Source::FlakeParts => module_options::info(app, FlakeParts, query).await,
+        Source::Nur => nur::info(app, query).await,
+        Source::Pinned if channel.is_some() => Err(err("Pinned package info uses flake.lock. Omit channel.")),
+        Source::Pinned => pinned_info(&params.flake_dir, &params.input, query, &params.system).await,
+        Source::HomeManager => info_html_options(app, HomeManager, query).await,
+        Source::Darwin => info_html_options(app, Darwin, query).await,
+        Source::Flakehub => info_flakehub(app, query).await,
+        Source::Nixvim => info_nixvim(app, query).await,
+        Source::Nvf => info_nvf(app, query).await,
+        Source::Wiki => info_wiki(app, query).await,
+        Source::NixDev => info_nixdev(app, query).await,
+        Source::Noogle => info_noogle(app, query).await,
+        Source::Nixhub => info_nixhub(app, query).await,
+        Source::NixLocate => Err(unsupported(params)),
+    }
+}
+
+async fn stats(app: &App, params: &NixParams) -> ToolResult {
+    match params.source {
+        Source::Nixos => stats_nixos(app, params.channel.as_deref().unwrap_or("unstable")).await,
+        Source::Microvm => module_options::stats(app, Microvm).await,
+        Source::FlakeParts => module_options::stats(app, FlakeParts).await,
+        Source::HomeManager => stats_html_options(app, HomeManager).await,
+        Source::Darwin => stats_html_options(app, Darwin).await,
+        Source::Flakes => stats_flakes(app).await,
+        Source::Flakehub => stats_flakehub(app).await,
+        Source::Nixvim => stats_nixvim(app).await,
+        Source::Nvf => stats_nvf(app).await,
+        Source::Noogle => stats_noogle(app).await,
+        source @ (Source::Wiki | Source::NixDev | Source::Nixhub) => {
+            Err(err(format!("Stats not available for source={source}.")))
+        }
+        _ => Err(unsupported(params)),
+    }
+}
+
+async fn browse(app: &App, params: &NixParams, limit: i64) -> ToolResult {
+    let query = &params.query;
+    match params.source {
+        Source::Nixos => {
+            Err(err("For NixOS options, use action=search with type=options, or action=info with type=option"))
+        }
+        Source::Microvm => module_options::browse(app, Microvm, query, limit).await,
+        Source::FlakeParts => module_options::browse(app, FlakeParts, query, limit).await,
+        Source::HomeManager => browse_options(app, HomeManager, query, limit).await,
+        Source::Darwin => browse_options(app, Darwin, query, limit).await,
+        Source::Nixvim => browse_nixvim(app, query, limit).await,
+        Source::Nvf => browse_nvf(app, query, limit).await,
+        Source::Noogle => browse_noogle(app, query, limit).await,
+        _ => Err(unsupported(params)),
+    }
+}
+
+async fn flake_inputs(app: &App, params: &NixParams, limit: usize) -> ToolResult {
+    let NixParams { query, kind, flake_dir, .. } = params;
+    match kind.unwrap_or(Kind::List) {
+        Kind::Lock => flake_inputs_lock(flake_dir, query, limit).await,
+        Kind::List => flake_inputs_list(app, flake_dir).await,
+        Kind::Ls if query.is_empty() => Err(err("Query required for ls (input name or input:path)")),
+        Kind::Ls => flake_inputs_ls(app, flake_dir, query, limit).await,
+        Kind::Read if query.is_empty() => Err(err("Query required for read (input:path format)")),
+        Kind::Read => flake_inputs_read(app, flake_dir, query, limit).await,
+        _ => Err(err("Type must be one of: list, ls, read, lock for flake-inputs")),
+    }
+}
+
+async fn store(params: NixParams, limit: usize) -> ToolResult {
+    let NixParams { query, kind, .. } = params;
+    if query.is_empty() {
+        return Err(err("Query required for store (absolute /nix/store/ path)"));
+    }
+    let operation = match kind {
+        Some(Kind::Ls) => store_ls,
+        Some(Kind::Read) => store_read,
+        _ => return Err(err("Type must be one of: ls, read for store")),
+    };
+    tokio::task::spawn_blocking(move || operation(&query, limit)).await.map_err(err)?
+}
+
+impl NixParams {
+    fn result_limit(&self) -> Result<i64, ToolError> {
+        let reads_lines = matches!(self.action, Action::FlakeInputs | Action::Store) && self.kind == Some(Kind::Read);
+        let (default, max) =
+            if reads_lines { (DEFAULT_LINE_LIMIT, MAX_LINE_LIMIT) } else { (DEFAULT_RESULT_LIMIT, 100) };
+        let limit = self.limit.unwrap_or(default);
+        if !(1..=max).contains(&limit) {
+            return Err(err(format!("Limit must be 1-{max} for this operation")));
+        }
+        Ok(limit)
     }
 }
 
 /// Route a `nix` tool call.
-pub async fn nix(app: &App, params: NixParams) -> String {
-    let (action, kind, limit) = (params.action.as_str(), params.kind.as_str(), params.limit);
-    let is_line_read = (action == "flake-inputs" || action == "store") && kind == "read";
-    if is_line_read {
-        if !(1..=MAX_LINE_LIMIT).contains(&limit) {
-            return err(format!("Limit must be 1-{MAX_LINE_LIMIT} for {action} read"));
-        }
-    } else if !(1..=100).contains(&limit) {
-        return err("Limit must be 1-100");
-    }
-    match action {
-        "search" => search(app, &params).await,
-        "info" => info(app, &params).await,
-        "stats" => stats(app, &params).await,
-        // `options` is the legacy alias: the name confused small models.
-        "browse" | "options" => browse(app, &params).await,
-        "channels" => list_channels(app).await,
-        "flake-inputs" => flake_inputs(&params).await,
-        "cache" if params.query.is_empty() => err("Package name required for cache action"),
-        "cache" if params.channel.is_some() => err(
+pub async fn nix(app: &App, params: NixParams) -> ToolResult {
+    let limit = params.result_limit()?;
+    match params.action {
+        Action::Search => search(app, &params, limit).await,
+        Action::Info => info(app, &params).await,
+        Action::Stats => stats(app, &params).await,
+        Action::Browse => browse(app, &params, limit).await,
+        Action::Channels => list_channels(app).await,
+        Action::FlakeInputs => flake_inputs(app, &params, limit as usize).await,
+        Action::Cache if params.query.is_empty() => Err(err("Package name required for cache action")),
+        Action::Cache if params.channel.is_some() => Err(err(
             "The cache action resolves versions with NixHub. It does not support a channel. Omit channel and optionally specify version and system.",
-        ),
-        "cache" if !matches!(params.source.as_str(), "nixos" | "nixhub") => err("The cache action uses source=nixhub."),
-        "cache" => check_binary_cache(app, &params.query, &params.version, &params.system).await,
-        "store" => store(&params).await,
-        other => err(format!(
-            "Unknown action: '{other}'. Must be one of: \
-             search, info, stats, browse, channels, flake-inputs, cache, store. \
-             Example: {{\"action\": \"search\", \"query\": \"firefox\"}}"
         )),
+        Action::Cache if !matches!(params.source, Source::Nixos | Source::Nixhub) => {
+            Err(err("The cache action uses source=nixhub."))
+        }
+        Action::Cache => check_binary_cache(app, &params.query, &params.version, &params.system).await,
+        Action::Store => store(params, limit as usize).await,
     }
 }
 
 /// Get package version history from NixHub.io.
-pub async fn nix_versions(app: &App, params: NixVersionsParams) -> String {
+pub async fn nix_versions(app: &App, params: NixVersionsParams) -> ToolResult {
     let NixVersionsParams { package, version, limit } = params;
     if crate::text::strip(&package).is_empty() {
-        return err("Package name required");
+        return Err(err("Package name required"));
     }
     if !package.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-        return err("Invalid package name");
+        return Err(err("Invalid package name"));
     }
     if !(1..=50).contains(&limit) {
-        return err("Limit must be 1-50");
+        return Err(err("Limit must be 1-50"));
     }
-    let data = match fetch_pkg(app, &package).await {
-        Ok(data) => data,
-        Err(failure) => return failure,
-    };
+    let data = fetch_pkg(app, &package).await?;
     let Some(releases) = data.as_array().filter(|releases| !releases.is_empty()) else {
-        return error(format!("Package '{package}' not found"), "NOT_FOUND");
+        return Err(error(format!("Package '{package}' not found"), "NOT_FOUND"));
     };
     let limit = limit as usize;
 
@@ -346,10 +383,13 @@ pub async fn nix_versions(app: &App, params: NixVersionsParams) -> String {
         if let Some(release) = releases.iter().find(|release| str_of(release, "version") == version) {
             let mut lines = vec![format!("Found {package} version {version}\n")];
             lines.extend(format_release(release));
-            return lines.join("\n");
+            return Ok(lines.join("\n"));
         }
         let available: Vec<&str> = releases.iter().take(limit).map(|release| str_of(release, "version")).collect();
-        return format!("Version {version} not found for {package}\nAvailable: {}", available.join(", "));
+        return Err(error(
+            format!("Version {version} not found for {package}\nAvailable: {}", available.join(", ")),
+            "NOT_FOUND",
+        ));
     }
 
     let latest = &releases[0];
@@ -373,7 +413,7 @@ pub async fn nix_versions(app: &App, params: NixVersionsParams) -> String {
         results.extend(format_release(release));
         results.push(String::new());
     }
-    crate::text::strip(&results.join("\n")).to_owned()
+    Ok(crate::text::strip(&results.join("\n")).to_owned())
 }
 
 fn schema(source: &str) -> Arc<JsonObject> {
@@ -381,9 +421,19 @@ fn schema(source: &str) -> Arc<JsonObject> {
     Arc::new(serde_json::from_str(source).expect("embedded tool schema is a JSON object"))
 }
 
+fn nix_schema() -> Arc<JsonObject> {
+    let mut schema = schema(NIX_SCHEMA);
+    let properties = &mut Arc::make_mut(&mut schema)["properties"];
+    for (field, values) in [("action", Action::VALUES), ("source", Source::VALUES), ("type", Kind::VALUES)] {
+        properties[field]["enum"] = serde_json::json!(values);
+    }
+    properties["source"]["default"] = serde_json::json!(default_source().as_str());
+    schema
+}
+
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     vec![
-        Tool::new("nix", NIX_DESCRIPTION, schema(NIX_SCHEMA)).with_title("Nix"),
+        Tool::new("nix", NIX_DESCRIPTION, nix_schema()).with_title("Nix"),
         Tool::new("nix_versions", "Get package version history from NixHub.io.", schema(NIX_VERSIONS_SCHEMA))
             .with_title("Nix Versions"),
     ]
@@ -399,16 +449,16 @@ impl Server {
         Self { app }
     }
 
-    async fn dispatch(app: Arc<App>, name: String, arguments: Value) -> Result<String, ErrorData> {
+    async fn dispatch(app: Arc<App>, name: String, arguments: Value) -> Result<ToolResult, ErrorData> {
         let invalid = |failure: serde_json::Error| format!("Invalid arguments for tool '{name}': {failure}");
         Ok(match name.as_str() {
             "nix" => match serde_json::from_value(arguments) {
                 Ok(params) => nix(&app, params).await,
-                Err(failure) => return Ok(err(invalid(failure))),
+                Err(failure) => Err(err(invalid(failure))),
             },
             "nix_versions" => match serde_json::from_value(arguments) {
                 Ok(params) => nix_versions(&app, params).await,
-                Err(failure) => return Ok(err(invalid(failure))),
+                Err(failure) => Err(err(invalid(failure))),
             },
             other => return Err(ErrorData::invalid_params(format!("Unknown tool: {other}"), None)),
         })
@@ -455,16 +505,18 @@ impl ServerHandler for Server {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let work = tokio::spawn(Self::dispatch(self.app.clone(), name, arguments));
         let abort = work.abort_handle();
-        let text = tokio::select! {
-            joined = work => joined.unwrap_or_else(|failure| Ok(err(format!("Tool failed: {failure}"))))?,
+        let result = tokio::select! {
+            joined = work => joined.unwrap_or_else(|failure| Ok(Err(err(format!("Tool failed: {failure}")))))?,
             () = context.ct.cancelled() => {
                 abort.abort();
                 return Err(ErrorData::internal_error("Request cancelled", None));
             }
         };
-        let is_error = text.starts_with("Error (");
-        let content = vec![ContentBlock::text(text)];
-        Ok(if is_error { CallToolResult::error(content) } else { CallToolResult::success(content) }.into())
+        let response = match result {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(failure) => CallToolResult::error(vec![ContentBlock::text(failure.to_string())]),
+        };
+        Ok(response.into())
     }
 }
 
@@ -478,31 +530,31 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_schema() {
-        let schema: Value = serde_json::from_str(NIX_SCHEMA).unwrap_or_default();
-        let parsed = params(json!({"action": "search"})).ok();
-        let parsed = parsed.as_ref();
-        let default = |key: &str| schema["properties"][key]["default"].clone();
-        assert_eq!(default("source"), json!(parsed.map(|p| p.source.as_str())));
-        assert_eq!(default("type"), json!(parsed.map(|p| p.kind.as_str())));
-        assert_eq!(default("channel"), json!(parsed.and_then(|p| p.channel.as_deref())));
-        assert_eq!(default("limit"), json!(parsed.map(|p| p.limit)));
-        assert_eq!(default("version"), json!(parsed.map(|p| p.version.as_str())));
-    }
+    fn schema_matches_arguments() -> Result<(), serde_json::Error> {
+        let schema = nix_schema();
+        let parsed = params(json!({"action": "search"}))?;
+        let properties = &schema["properties"];
+        assert_eq!(properties["source"]["default"], parsed.source.as_str());
+        assert_eq!(properties["version"]["default"], parsed.version);
+        assert_eq!(properties["flake_dir"]["default"], parsed.flake_dir);
+        assert_eq!(properties["input"]["default"], parsed.input);
 
-    #[test]
-    fn schema_properties_are_exactly_the_struct_fields() {
-        let schema: Value = serde_json::from_str(NIX_SCHEMA).unwrap_or_default();
         let mut sample = serde_json::Map::new();
-        for key in schema["properties"].as_object().into_iter().flatten().map(|(key, _)| key) {
-            sample.insert(key.clone(), if key == "limit" { json!(1) } else { json!("x") });
+        for (key, field) in properties.as_object().into_iter().flatten() {
+            let value = match key.as_str() {
+                "limit" => json!(1),
+                "action" | "source" | "type" => field["enum"][0].clone(),
+                _ => json!("x"),
+            };
+            sample.insert(key.clone(), value);
         }
-        assert!(params(Value::Object(sample)).is_ok());
+        params(Value::Object(sample))?;
+        Ok(())
     }
 
     #[test]
     fn integers_accept_numeric_strings_and_whole_floats() {
-        let limit = |value: Value| params(json!({"action": "x", "limit": value})).map(|p| p.limit).ok();
+        let limit = |value: Value| params(json!({"action": "search", "limit": value})).ok().and_then(|p| p.limit);
         assert_eq!(limit(json!("5")), Some(5));
         assert_eq!(limit(json!(5.0)), Some(5));
         assert_eq!(limit(json!(5.5)), None);
@@ -515,9 +567,17 @@ mod tests {
     }
 
     #[test]
-    fn line_limit_promotes_only_the_default() {
-        assert_eq!(line_limit(20), 500);
-        assert_eq!(line_limit(7), 7);
-        assert_eq!(line_limit(5000), 2000);
+    fn read_limit_defaults_only_when_omitted() {
+        let read_limit = |limit| {
+            let mut args = json!({"action": "store", "type": "read"});
+            if let Some(limit) = limit {
+                args["limit"] = json!(limit);
+            }
+            params(args).ok().and_then(|p| p.result_limit().ok())
+        };
+        assert_eq!(read_limit(None), Some(500));
+        assert_eq!(read_limit(Some(20)), Some(20));
+        assert_eq!(read_limit(Some(2000)), Some(2000));
+        assert_eq!(read_limit(Some(2001)), None);
     }
 }

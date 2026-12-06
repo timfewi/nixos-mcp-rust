@@ -2,16 +2,16 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
-use std::sync::LazyLock;
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use regex::Regex;
 use serde_json::{Value, json};
 
-use super::base::{EsError, embedded_commit, es_count, es_query_with_status as es_query, with_nixos_index};
+use super::base::{EsError, embedded_commit, es_count, es_query, with_nixos_index};
 use super::flakes::search_flakes;
 use crate::App;
-use crate::text::{commas, display, error, first_chars, str_of, strings, strip, truthy, words};
+use crate::html::strip_html;
+use crate::text::{commas, first_chars, json_text, str_of, strings, strip, truthy, words};
+use crate::tool_error::{ToolResult, error};
 
 // Field weights mirror the search.nixos.org frontend Elm source (nixos-search:
 // frontend/src/Search/Query.elm). Each `field^w` is followed by `field.*^(w*0.6)`
@@ -41,8 +41,6 @@ const PACKAGE_POPULARITY: [(&str, f64); 2] = [("package_repology_repos", 20.0), 
 /// noticeably slower. 200 chars covers any realistic name while blocking
 /// LLM-generated paragraphs.
 const MAX_QUERY_LEN: usize = 200;
-
-static TAG: LazyLock<Regex> = LazyLock::new(|| crate::text::regex(r"<[^>]+>"));
 
 /// Lower-case the query and split it into clause-safe words. ES wildcard
 /// metacharacters are stripped rather than escaped: none can occur in an
@@ -144,11 +142,7 @@ fn package_rescore() -> Value {
 }
 
 fn clean_option_description(desc: &str) -> String {
-    if !desc.contains("<rendered-html>") {
-        return desc.to_owned();
-    }
-    let inner = desc.replace("<rendered-html>", "").replace("</rendered-html>", "");
-    strip(&TAG.replace_all(&inner, "")).to_owned()
+    if desc.contains("<rendered-html>") { strip_html(desc) } else { desc.to_owned() }
 }
 
 fn source_of(hit: &Value) -> &Value {
@@ -156,14 +150,14 @@ fn source_of(hit: &Value) -> &Value {
 }
 
 /// Search NixOS packages, options, or programs via Elasticsearch.
-pub async fn search_nixos(app: &App, query: &str, search_type: &str, limit: i64, channel: &str) -> String {
+pub async fn search_nixos(app: &App, query: &str, search_type: &str, limit: i64, channel: &str) -> ToolResult {
     if search_type == "flakes" {
         return search_flakes(app, query, limit).await;
     }
     let query = first_chars(strip(query), MAX_QUERY_LEN);
     if query_words(query).is_empty() {
         // An empty multi_match would just be a slow way to match nothing.
-        return format!("No {search_type} found matching '{query}'");
+        return Ok(format!("No {search_type} found matching '{query}'"));
     }
 
     let (es, rescore) = match search_type {
@@ -337,7 +331,7 @@ async fn info_package(app: &App, index: &str, name: &str, channel: &str) -> Resu
         hits = chosen.cloned().into_iter().collect();
     }
     let Some(hit) = hits.first() else {
-        return Ok(error(format!("Package '{name}' not found"), "NOT_FOUND"));
+        return Err(EsError::Tool(error(format!("Package '{name}' not found"), "NOT_FOUND")));
     };
 
     let src = source_of(hit);
@@ -354,7 +348,7 @@ async fn info_package(app: &App, index: &str, name: &str, channel: &str) -> Resu
     }
     if let Some(homepage) = src.get("package_homepage").filter(|homepage| truthy(homepage)) {
         let first = homepage.as_array().and_then(|list| list.first()).unwrap_or(homepage);
-        info.push(format!("Homepage: {}", display(first)));
+        info.push(format!("Homepage: {}", json_text(first)));
     }
     let licenses = strings(src.get("package_license_set"));
     if !licenses.is_empty() {
@@ -390,7 +384,7 @@ async fn info_package(app: &App, index: &str, name: &str, channel: &str) -> Resu
 async fn info_option(app: &App, index: &str, name: &str) -> Result<String, EsError> {
     let hits = es_query(app, index, term_query("option", "option_name", name), 1, None).await?;
     let Some(hit) = hits.first() else {
-        return Ok(error(format!("Option '{name}' not found"), "NOT_FOUND"));
+        return Err(EsError::Tool(error(format!("Option '{name}' not found"), "NOT_FOUND")));
     };
     let src = source_of(hit);
     let mut info = vec![format!("Option: {}", str_of(src, "option_name"))];
@@ -415,7 +409,7 @@ async fn info_option(app: &App, index: &str, name: &str) -> Result<String, EsErr
 }
 
 /// Get detailed info for a NixOS package or option.
-pub async fn info_nixos(app: &App, name: &str, info_type: &str, channel: &str) -> String {
+pub async fn info_nixos(app: &App, name: &str, info_type: &str, channel: &str) -> ToolResult {
     with_nixos_index(app, channel, |index| async move {
         if info_type == "package" {
             info_package(app, &index, name, channel).await
@@ -427,7 +421,7 @@ pub async fn info_nixos(app: &App, name: &str, info_type: &str, channel: &str) -
 }
 
 /// Get NixOS package and option counts for a channel.
-pub async fn stats_nixos(app: &App, channel: &str) -> String {
+pub async fn stats_nixos(app: &App, channel: &str) -> ToolResult {
     with_nixos_index(app, channel, |index| async move {
         let (pkg_count, opt_count) =
             tokio::try_join!(es_count(app, &index, "package"), es_count(app, &index, "option"))?;
@@ -468,5 +462,9 @@ mod tests {
     fn option_descriptions_drop_rendered_html() {
         assert_eq!(clean_option_description("<rendered-html><p>Hi <b>x</b></p></rendered-html>"), "Hi x");
         assert_eq!(clean_option_description("a < b"), "a < b");
+        assert_eq!(
+            clean_option_description("<rendered-html>&lt;name&gt; &amp; value</rendered-html>"),
+            "<name> & value"
+        );
     }
 }

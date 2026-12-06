@@ -10,7 +10,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::text::{collapse, ellipsize, error};
+use crate::text::{collapse, ellipsize};
+use crate::tool_error::{ToolResult, error};
 
 const LOCATE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STDOUT_BYTES: u64 = 128 * 1024;
@@ -145,25 +146,25 @@ async fn run(mut command: Command, limit: usize) -> Result<(Vec<String>, bool), 
     Ok((matches, truncated))
 }
 
-pub async fn search(query: &str, limit: usize) -> String {
+pub async fn search(query: &str, limit: usize) -> ToolResult {
     if query.is_empty() || query.ends_with('/') || query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control)
     {
-        return error("Expected a literal file name or path (up to 4096 bytes)", "INVALID_INPUT");
+        return Err(error("Expected a literal file name or path (up to 4096 bytes)", "INVALID_INPUT"));
     }
     let index = match tokio::task::spawn_blocking(LocalIndex::detect).await {
         Ok(Some(index)) => index,
         Ok(None) => {
-            return error(
+            return Err(error(
                 "nix-locate was not found on PATH. Install nix-index and prepare a local database.",
                 "UNAVAILABLE",
-            );
+            ));
         }
-        Err(failure) => return error(failure, "LOCATE_ERROR"),
+        Err(failure) => return Err(error(failure, "LOCATE_ERROR")),
     };
     let (matches, truncated) = match tokio::time::timeout(LOCATE_TIMEOUT, run(index.command(query), limit)).await {
         Ok(Ok(result)) => result,
-        Ok(Err(failure)) => return error(failure, "LOCATE_ERROR"),
-        Err(_) => return error("nix-locate timed out", "LOCATE_ERROR"),
+        Ok(Err(failure)) => return Err(error(failure, "LOCATE_ERROR")),
+        Err(_) => return Err(error("nix-locate timed out", "LOCATE_ERROR")),
     };
     let title = if matches.is_empty() && !truncated {
         format!("No indexed files matched '{query}'")
@@ -178,7 +179,7 @@ pub async fn search(query: &str, limit: usize) -> String {
     if truncated {
         lines.push("Output limit reached.".to_owned());
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]

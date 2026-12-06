@@ -10,7 +10,8 @@ use crate::App;
 use crate::config::WIKI_API;
 use crate::html::{fragment_text_without, strip_html};
 use crate::http::FetchError;
-use crate::text::{collapse, commas, ellipsize, err, error, str_of, strip};
+use crate::text::{collapse, commas, ellipsize, str_of, strip};
+use crate::tool_error::{ToolError, ToolResult, err, error};
 
 /// Rendered-page chrome that carries no article content: the language bar,
 /// maintenance notices, citation markers, references and edit-section links.
@@ -27,7 +28,7 @@ const QUOTE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'_').remove(b'.').remove(b'-'
 static TRANSLATE_MARKUP: LazyLock<Regex> = LazyLock::new(|| crate::text::regex(r"</?translate>|<!--T:\d+-->"));
 static SPACE_BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| crate::text::regex(r"\s+([,.;:!?)\]])"));
 
-fn describe(failure: &FetchError) -> String {
+fn describe(failure: &FetchError) -> ToolError {
     match failure {
         FetchError::Timeout => error("Wiki API timed out", "TIMEOUT"),
         FetchError::Parse(msg) => err(msg),
@@ -40,7 +41,7 @@ fn page_url(title: &str) -> String {
 }
 
 /// Search NixOS Wiki via MediaWiki API.
-pub async fn search_wiki(app: &App, query: &str, limit: i64) -> String {
+pub async fn search_wiki(app: &App, query: &str, limit: i64) -> ToolResult {
     // "home-manager" -> "home manager" finds the "Home Manager" page.
     let normalized = query.replace('-', " ");
     let limit = limit.to_string();
@@ -55,11 +56,11 @@ pub async fn search_wiki(app: &App, query: &str, limit: i64) -> String {
     let request = app.http.get(WIKI_API).query(&params);
     let data = match app.http.send(request, 15).await.and_then(|resp| resp.ok()?.json()) {
         Ok(data) => data,
-        Err(failure) => return describe(&failure),
+        Err(failure) => return Err(describe(&failure)),
     };
     let items = data.pointer("/query/search").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     if items.is_empty() {
-        return format!("No wiki articles found matching '{query}'");
+        return Ok(format!("No wiki articles found matching '{query}'"));
     }
     let mut results = vec![format!("Found {} wiki articles matching '{query}':\n", items.len())];
     for item in items {
@@ -76,7 +77,7 @@ pub async fn search_wiki(app: &App, query: &str, limit: i64) -> String {
         }
         results.push(String::new());
     }
-    strip(&results.join("\n")).to_owned()
+    Ok(strip(&results.join("\n")).to_owned())
 }
 
 /// Flatten the rendered intro section to plain text, dropping page chrome.
@@ -90,7 +91,7 @@ fn wiki_html_to_text(html: &str) -> String {
 ///
 /// wiki.nixos.org does not install the TextExtracts extension, so `action=parse`
 /// on section 0 renders the intro, which is then stripped to text.
-pub async fn info_wiki(app: &App, title: &str) -> String {
+pub async fn info_wiki(app: &App, title: &str) -> ToolResult {
     let params = [
         ("action", "parse"),
         ("page", title),
@@ -105,15 +106,15 @@ pub async fn info_wiki(app: &App, title: &str) -> String {
     let request = app.http.get(WIKI_API).query(&params);
     let data = match app.http.send(request, 15).await.and_then(|resp| resp.ok()?.json()) {
         Ok(data) => data,
-        Err(failure) => return describe(&failure),
+        Err(failure) => return Err(describe(&failure)),
     };
     if let Some(failure) = data.get("error") {
         let code = str_of(failure, "code");
         if NOT_FOUND_CODES.contains(&code) {
-            return error(format!("Wiki page '{title}' not found"), "NOT_FOUND");
+            return Err(error(format!("Wiki page '{title}' not found"), "NOT_FOUND"));
         }
         let info = failure.get("info").and_then(Value::as_str).unwrap_or(code);
-        return error(format!("Wiki API error: {info}"), "API_ERROR");
+        return Err(error(format!("Wiki API error: {info}"), "API_ERROR"));
     }
     let parsed = data.get("parse").unwrap_or(&Value::Null);
     let page_title = parsed.get("title").and_then(Value::as_str).unwrap_or(title);
@@ -123,7 +124,7 @@ pub async fn info_wiki(app: &App, title: &str) -> String {
     if !extract.is_empty() {
         results.push(ellipsize(&extract, EXTRACT_LIMIT));
     }
-    results.join("\n")
+    Ok(results.join("\n"))
 }
 
 #[cfg(test)]

@@ -8,7 +8,8 @@ use tokio::sync::OnceCell;
 
 use crate::App;
 use crate::http::Http;
-use crate::text::{ellipsize, error, score_option_match, str_of};
+use crate::text::{ellipsize, score_option_match, str_of};
+use crate::tool_error::{ToolResult, error};
 
 const INDEX_REF: &str = "https://api.github.com/repos/nix-community/nur-search/git/ref/heads/main";
 const REPOSITORIES: &str = "https://raw.githubusercontent.com/nix-community/NUR/master/repos.json";
@@ -71,10 +72,10 @@ async fn catalogue(app: &App) -> Result<&Catalogue, String> {
     app.caches.nur.catalogue.get_or_try_init(|| load(&app.http)).await
 }
 
-pub async fn search(app: &App, query: &str, limit: usize) -> String {
+pub async fn search(app: &App, query: &str, limit: usize) -> ToolResult {
     let catalogue = match catalogue(app).await {
         Ok(catalogue) => catalogue,
-        Err(e) => return error(e, "API_ERROR"),
+        Err(e) => return Err(error(e, "API_ERROR")),
     };
     let mut matches: Vec<_> = catalogue
         .packages
@@ -97,19 +98,19 @@ pub async fn search(app: &App, query: &str, limit: usize) -> String {
             lines.push(format!("  {}", ellipsize(desc, 200)));
         }
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
-pub async fn info(app: &App, attr: &str) -> String {
+pub async fn info(app: &App, attr: &str) -> ToolResult {
     let catalogue = match catalogue(app).await {
         Ok(catalogue) => catalogue,
-        Err(e) => return error(e, "API_ERROR"),
+        Err(e) => return Err(error(e, "API_ERROR")),
     };
     let Some(package) = catalogue.packages.get(attr) else {
-        return error(
+        return Err(error(
             format!("NUR package '{attr}' not found. Use the full nur.repos.<repo>.<attr> path."),
             "NOT_FOUND",
-        );
+        ));
     };
     let mut lines = vec![
         format!("NUR community package: {attr}"),
@@ -136,5 +137,5 @@ pub async fn info(app: &App, attr: &str) -> String {
     if let Some(desc) = &package.meta.description {
         lines.push(format!("Description: {desc}"));
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }

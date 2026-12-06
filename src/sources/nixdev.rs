@@ -8,7 +8,8 @@ use crate::App;
 use crate::caches::NixDevIndex;
 use crate::config::NIXDEV_BASE_URL;
 use crate::http::FetchError;
-use crate::text::{err, error, strip};
+use crate::text::strip;
+use crate::tool_error::{ToolResult, err, error};
 
 /// Cap the markdown body at 200KB (~50k tokens) to avoid swamping the LLM.
 const MAX_MD_BYTES: usize = 200 * 1024;
@@ -62,14 +63,14 @@ fn score_documents(index: &NixDevIndex, query: &str) -> Vec<(usize, i64)> {
 }
 
 /// Search nix.dev documentation via the cached Sphinx index.
-pub async fn search_nixdev(app: &App, query: &str, limit: i64) -> String {
+pub async fn search_nixdev(app: &App, query: &str, limit: i64) -> ToolResult {
     let index = match app.caches.nixdev_index(&app.http).await {
         Ok(index) => index,
-        Err(failure) => return error(failure, "API_ERROR"),
+        Err(failure) => return Err(error(failure, "API_ERROR")),
     };
     let mut docs = score_documents(&index, query);
     if docs.is_empty() {
-        return format!("No nix.dev documentation found matching '{query}'");
+        return Ok(format!("No nix.dev documentation found matching '{query}'"));
     }
     docs.truncate(limit as usize);
     let mut results = vec![format!("Found {} nix.dev docs matching '{query}':\n", docs.len())];
@@ -80,7 +81,7 @@ pub async fn search_nixdev(app: &App, query: &str, limit: i64) -> String {
             results.push(String::new());
         }
     }
-    strip(&results.join("\n")).to_owned()
+    Ok(strip(&results.join("\n")).to_owned())
 }
 
 /// Normalize a nix.dev query into a docname. Accepts a bare docname, a nix.dev
@@ -105,32 +106,32 @@ fn extract_title<'a>(body: &'a str, fallback: &'a str) -> &'a str {
 }
 
 /// Fetch a nix.dev page as markdown.
-pub async fn info_nixdev(app: &App, query: &str) -> String {
+pub async fn info_nixdev(app: &App, query: &str) -> ToolResult {
     if strip(query).is_empty() {
-        return err("Query required for nix-dev info (docname or URL)");
+        return Err(err("Query required for nix-dev info (docname or URL)"));
     }
     let docname = normalize_docname(query);
     if docname.is_empty() {
-        return err("Empty docname after normalization");
+        return Err(err("Empty docname after normalization"));
     }
     // The docname is interpolated into a URL path.
     if docname.split('/').any(|part| part == "..") {
-        return err("Invalid docname: path traversal not allowed");
+        return Err(err("Invalid docname: path traversal not allowed"));
     }
 
     let url = format!("{NIXDEV_BASE_URL}/_sources/{docname}.md");
     let request = app.http.get(&url);
     let response = match app.http.send_truncated(request, 15, MAX_MD_BYTES).await {
         Ok(response) if response.status() == 404 => {
-            return error(format!("nix.dev page not found: {docname}"), "NOT_FOUND");
+            return Err(error(format!("nix.dev page not found: {docname}"), "NOT_FOUND"));
         }
         Ok(response) => response.ok(),
         Err(failure) => Err(failure),
     };
     let response = match response {
         Ok(response) => response,
-        Err(FetchError::Timeout) => return error("nix.dev request timed out", "TIMEOUT"),
-        Err(failure) => return error(format!("nix.dev request failed: {failure}"), "API_ERROR"),
+        Err(FetchError::Timeout) => return Err(error("nix.dev request timed out", "TIMEOUT")),
+        Err(failure) => return Err(error(format!("nix.dev request failed: {failure}"), "API_ERROR")),
     };
 
     let truncated = response.body.len() > MAX_MD_BYTES;
@@ -148,7 +149,7 @@ pub async fn info_nixdev(app: &App, query: &str) -> String {
         lines.push(String::new());
         lines.push("[truncated]".to_owned());
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]

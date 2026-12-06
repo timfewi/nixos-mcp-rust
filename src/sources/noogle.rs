@@ -2,19 +2,16 @@
 
 use crate::App;
 use crate::caches::NoogleDoc;
-use crate::text::{by_count, by_count_then_key, commas, ellipsize, error, strip, tally};
+use crate::sources::options::prefix_matches;
+use crate::text::{by_count, by_count_then_key, casefold, commas, ellipsize, strip, tally};
+use crate::tool_error::{ToolError, ToolResult, error};
 
-macro_rules! docs_or_return {
-    ($app:expr) => {
-        match $app.caches.noogle(&$app.http).await {
-            Ok(docs) => docs,
-            Err(failure) => return error(failure, "API_ERROR"),
-        }
-    };
+fn api_error(failure: String) -> ToolError {
+    error(failure, "API_ERROR")
 }
 
 fn score(doc: &NoogleDoc, query: &str) -> i32 {
-    let path = doc.path.to_lowercase();
+    let path = casefold(&doc.path);
     if path == query {
         100
     } else if path.rsplit('.').next() == Some(query) {
@@ -22,9 +19,9 @@ fn score(doc: &NoogleDoc, query: &str) -> i32 {
         80
     } else if path.contains(query) {
         if path.ends_with(query) { 50 } else { 30 }
-    } else if doc.aliases.iter().any(|alias| alias.to_lowercase().contains(query)) {
+    } else if doc.aliases.iter().any(|alias| casefold(alias).contains(query)) {
         40
-    } else if doc.description.to_lowercase().contains(query) {
+    } else if casefold(&doc.description).contains(query) {
         10
     } else {
         0
@@ -32,15 +29,15 @@ fn score(doc: &NoogleDoc, query: &str) -> i32 {
 }
 
 /// Search Noogle functions by name, path, or documentation content.
-pub async fn search_noogle(app: &App, query: &str, limit: i64) -> String {
-    let docs = docs_or_return!(app);
-    let query_lower = query.to_lowercase();
+pub async fn search_noogle(app: &App, query: &str, limit: i64) -> ToolResult {
+    let docs = app.caches.noogle(&app.http).await.map_err(api_error)?;
+    let query_folded = casefold(query);
     let mut matches: Vec<(i32, &NoogleDoc)> =
-        docs.iter().map(|doc| (score(doc, &query_lower), doc)).filter(|(score, _)| *score > 0).collect();
+        docs.iter().map(|doc| (score(doc, &query_folded), doc)).filter(|(score, _)| *score > 0).collect();
     if matches.is_empty() {
-        return format!("No Noogle functions found matching '{query}'");
+        return Ok(format!("No Noogle functions found matching '{query}'"));
     }
-    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| casefold(&a.1.path).cmp(&casefold(&b.1.path))));
     matches.truncate(limit as usize);
 
     let mut results = vec![format!("Found {} Noogle functions matching '{query}':\n", matches.len())];
@@ -57,23 +54,23 @@ pub async fn search_noogle(app: &App, query: &str, limit: i64) -> String {
         }
         results.push(String::new());
     }
-    strip(&results.join("\n")).to_owned()
+    Ok(strip(&results.join("\n")).to_owned())
 }
 
 /// Prefer the document whose canonical path is the queried name, then one that
 /// lists it as an alias. Alias groups can be large, and the first document in
 /// index order is not the one the user asked about.
-fn find_doc<'a>(docs: &'a [NoogleDoc], name_lower: &str) -> (Option<&'a NoogleDoc>, Vec<&'a str>) {
+fn find_doc<'a>(docs: &'a [NoogleDoc], name_folded: &str) -> (Option<&'a NoogleDoc>, Vec<&'a str>) {
     let mut alias_match = None;
     let mut partial = Vec::new();
     for doc in docs {
-        let path = doc.path.to_lowercase();
-        if path == name_lower {
+        let path = casefold(&doc.path);
+        if path == name_folded {
             return (Some(doc), partial);
         }
-        if alias_match.is_none() && doc.aliases.iter().any(|alias| alias.to_lowercase() == name_lower) {
+        if alias_match.is_none() && doc.aliases.iter().any(|alias| casefold(alias) == name_folded) {
             alias_match = Some(doc);
-        } else if path.contains(name_lower) {
+        } else if path.contains(name_folded) {
             partial.push(doc.path.as_str());
         }
     }
@@ -81,15 +78,15 @@ fn find_doc<'a>(docs: &'a [NoogleDoc], name_lower: &str) -> (Option<&'a NoogleDo
 }
 
 /// Get detailed info for a specific Noogle function.
-pub async fn info_noogle(app: &App, name: &str) -> String {
-    let docs = docs_or_return!(app);
-    let (found, partial) = find_doc(&docs, &name.to_lowercase());
+pub async fn info_noogle(app: &App, name: &str) -> ToolResult {
+    let docs = app.caches.noogle(&app.http).await.map_err(api_error)?;
+    let (found, partial) = find_doc(&docs, &casefold(name));
     let Some(doc) = found else {
         if partial.is_empty() {
-            return error(format!("Noogle function '{name}' not found"), "NOT_FOUND");
+            return Err(error(format!("Noogle function '{name}' not found"), "NOT_FOUND"));
         }
         let suggestions = partial[..partial.len().min(5)].join(", ");
-        return error(format!("Function '{name}' not found. Similar: {suggestions}"), "NOT_FOUND");
+        return Err(error(format!("Function '{name}' not found. Similar: {suggestions}"), "NOT_FOUND"));
     };
 
     let mut results = vec![format!("Noogle Function: {}", doc.path)];
@@ -124,7 +121,7 @@ pub async fn info_noogle(app: &App, name: &str) -> String {
             None => format!("Source: {}", doc.position_file),
         });
     }
-    strip(&results.join("\n")).to_owned()
+    Ok(strip(&results.join("\n")).to_owned())
 }
 
 /// `lib.strings.concat` -> `lib.strings`; dot-less paths are their own category.
@@ -137,8 +134,8 @@ fn categories(docs: &[NoogleDoc]) -> Vec<(String, i64)> {
 }
 
 /// Get Noogle statistics.
-pub async fn stats_noogle(app: &App) -> String {
-    let docs = docs_or_return!(app);
+pub async fn stats_noogle(app: &App) -> ToolResult {
+    let docs = app.caches.noogle(&app.http).await.map_err(api_error)?;
     let counts = categories(&docs);
     let with_signatures = docs.iter().filter(|doc| !doc.signature.is_empty()).count();
     let with_docs = docs.iter().filter(|doc| !doc.description.is_empty()).count();
@@ -155,35 +152,37 @@ pub async fn stats_noogle(app: &App) -> String {
     }
     results.push(String::new());
     results.push("Data source: noogle.dev (updated daily)".to_owned());
-    results.join("\n")
+    Ok(results.join("\n"))
 }
 
 /// Browse Noogle functions by prefix, or list categories if no prefix.
-pub async fn browse_noogle(app: &App, prefix: &str) -> String {
-    let docs = docs_or_return!(app);
+pub async fn browse_noogle(app: &App, prefix: &str, limit: i64) -> ToolResult {
+    let docs = app.caches.noogle(&app.http).await.map_err(api_error)?;
+    Ok(browse(&docs, prefix, limit as usize))
+}
+
+fn browse(docs: &[NoogleDoc], prefix: &str, limit: usize) -> String {
+    let prefix = strip(prefix).trim_end_matches('.');
     if prefix.is_empty() {
-        let counts = categories(&docs);
+        let counts = categories(docs);
         let mut results = vec![format!("Noogle function categories ({} total):\n", counts.len())];
-        for (cat, count) in by_count_then_key(counts) {
+        let remaining = counts.len().saturating_sub(limit);
+        for (cat, count) in by_count_then_key(counts).into_iter().take(limit) {
             results.push(format!("* {cat} ({count} functions)"));
+        }
+        if remaining > 0 {
+            results.push(format!("... and {remaining} more categories"));
         }
         return results.join("\n");
     }
-    let prefix_lower = prefix.to_lowercase();
-    let prefix_dot = if prefix_lower.ends_with('.') { prefix_lower.clone() } else { format!("{prefix_lower}.") };
-    let mut matches: Vec<&NoogleDoc> = docs
-        .iter()
-        .filter(|doc| {
-            let path = doc.path.to_lowercase();
-            path.starts_with(&prefix_dot) || path == prefix_lower
-        })
-        .collect();
+    let folded = casefold(prefix);
+    let mut matches: Vec<_> = docs.iter().filter(|doc| prefix_matches(&doc.path, &folded)).collect();
     if matches.is_empty() {
         return format!("No Noogle functions found with prefix '{prefix}'");
     }
-    matches.sort_by(|a, b| a.path.cmp(&b.path));
+    matches.sort_by_cached_key(|doc| casefold(&doc.path));
     let mut results = vec![format!("Noogle functions with prefix '{prefix}' ({} found):\n", matches.len())];
-    for doc in matches.iter().take(100) {
+    for doc in matches.iter().take(limit) {
         results.push(format!("* {}", doc.path));
         if !doc.signature.is_empty() {
             results.push(format!("  Type: {}", ellipsize(&doc.signature, 80)));
@@ -193,8 +192,9 @@ pub async fn browse_noogle(app: &App, prefix: &str) -> String {
         }
         results.push(String::new());
     }
-    if matches.len() > 100 {
-        results.push(format!("... and {} more functions", matches.len() - 100));
+    let remaining = matches.len().saturating_sub(limit);
+    if remaining > 0 {
+        results.push(format!("... and {remaining} more functions"));
     }
     strip(&results.join("\n")).to_owned()
 }
@@ -221,6 +221,15 @@ mod tests {
         aliased.aliases = vec!["id".to_owned()];
         let docs = vec![aliased, doc("id")];
         assert_eq!(find_doc(&docs, "id").0.map(|d| d.path.as_str()), Some("id"));
+    }
+
+    #[test]
+    fn browse_folds_names_and_limits_results() {
+        let docs = [doc("lib.Straße.first"), doc("lib.Straße.second"), doc("lib.Straßenbahn.other")];
+        let text = browse(&docs, "LIB.STRASSE.", 1);
+        assert!(text.contains("(2 found)"), "{text}");
+        assert!(text.contains("* lib.Straße.first") && !text.contains("lib.Straße.second"), "{text}");
+        assert!(text.ends_with("... and 1 more functions"), "{text}");
     }
 
     #[test]

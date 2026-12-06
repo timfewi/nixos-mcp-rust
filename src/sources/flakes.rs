@@ -7,7 +7,9 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::text::{commas, ellipsize, err, str_of, strip};
+use crate::text::{commas, ellipsize, str_of, strip};
+
+use crate::tool_error::{ToolError, ToolResult};
 
 use super::base::{EsError, es_count, es_response};
 
@@ -135,12 +137,12 @@ async fn run_search(app: &App, index: &str, query: &str, limit: i64) -> Result<S
 }
 
 /// Search NixOS flakes by name or description.
-pub async fn search_flakes(app: &App, query: &str, limit: i64) -> String {
+pub async fn search_flakes(app: &App, query: &str, limit: i64) -> ToolResult {
     with_flake_index(app, |index| async move { run_search(app, &index, query, limit).await }).await
 }
 
 /// Get flake ecosystem statistics.
-pub async fn stats_flakes(app: &App) -> String {
+pub async fn stats_flakes(app: &App) -> ToolResult {
     with_flake_index(app, |index| async move {
         let total = es_count(app, &index, "package").await?;
         Ok(format!("NixOS Flakes Statistics:\n* Available packages: {}", commas(total)))
@@ -148,7 +150,7 @@ pub async fn stats_flakes(app: &App) -> String {
     .await
 }
 
-async fn with_flake_index<F>(app: &App, mut run: impl FnMut(String) -> F) -> String
+async fn with_flake_index<F>(app: &App, mut run: impl FnMut(String) -> F) -> ToolResult
 where
     F: Future<Output = Result<String, EsError>> + Send,
 {
@@ -157,9 +159,9 @@ where
     if result.as_ref().is_err_and(EsError::is_not_found) {
         app.caches.channels.refresh_after_404(&flake_index).await;
         let updated = app.caches.channels.flake_index(&app.http).await;
-        return run(updated).await.unwrap_or_else(err);
+        return run(updated).await.map_err(ToolError::from);
     }
-    result.unwrap_or_else(err)
+    result.map_err(ToolError::from)
 }
 
 #[cfg(test)]

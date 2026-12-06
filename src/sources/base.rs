@@ -1,27 +1,26 @@
 //! Functionality shared across data sources.
 
-use std::fmt;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use futures::{StreamExt, stream};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::caches::{Channels, HtmlSource};
+use crate::caches::{ChannelListing, Channels, HtmlSource};
 use crate::config::{GITHUB_API, NIXOS_API};
-use crate::html::HtmlOption;
 use crate::http::FetchError;
-use crate::text::{by_count, by_count_then_key, casefold, commas, err, error, score_option_match, str_of, tally};
+use crate::sources::options::{Catalogue, OptionDoc};
+use crate::text::str_of;
+use crate::tool_error::{ToolError, ToolResult, err};
 
 /// Per-process lifetime of a GitHub branch HEAD lookup, so a long-running server
 /// does not keep reporting a stale HEAD after upstream advances.
 const BRANCH_REV_TTL: Duration = Duration::from_secs(600);
 
-/// Maximum options listed by a prefix browse before truncating.
-const BROWSE_DISPLAY_LIMIT: usize = 100;
-
-pub async fn channel_suggestions(channels: &Channels, invalid: &str) -> String {
+fn channel_suggestions(channels: &Channels, invalid: &str) -> String {
     let available: Vec<&str> = channels.keys().map(String::as_str).collect();
     let invalid_lower = invalid.to_lowercase();
     let mut suggestions: Vec<&str> = available
@@ -46,17 +45,7 @@ pub async fn channel_suggestions(channels: &Channels, invalid: &str) -> String {
 
 /// Run a search against the NixOS Elasticsearch index. `rescore` is a top-level
 /// search-body key, used to re-rank the top window after the main query.
-pub async fn es_query(
-    app: &App,
-    index: &str,
-    query: Value,
-    size: i64,
-    rescore: Option<Value>,
-) -> Result<Vec<Value>, String> {
-    es_query_with_status(app, index, query, size, rescore).await.map_err(|failure| failure.to_string())
-}
-
-pub(crate) async fn es_query_with_status(
+pub(crate) async fn es_query(
     app: &App,
     index: &str,
     query: Value,
@@ -72,27 +61,33 @@ pub(crate) async fn es_query_with_status(
 }
 
 #[derive(Debug)]
-pub(crate) struct EsError(FetchError);
+pub(crate) enum EsError {
+    Fetch(FetchError),
+    Tool(ToolError),
+}
 
 impl EsError {
     pub(crate) fn invalid(field: &str) -> Self {
-        Self(FetchError::Parse(format!("Invalid Elasticsearch response field: {field}")))
+        Self::Fetch(FetchError::Parse(format!("Invalid Elasticsearch response field: {field}")))
     }
 
     pub(crate) fn is_not_found(&self) -> bool {
-        matches!(self.0, FetchError::Status(404, _))
+        matches!(self, Self::Fetch(FetchError::Status(404, _)))
     }
 }
 
-impl fmt::Display for EsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "API error: {}", self.0)
+impl From<EsError> for ToolError {
+    fn from(failure: EsError) -> Self {
+        match failure {
+            EsError::Fetch(failure) => err(format!("API error: {failure}")),
+            EsError::Tool(failure) => failure,
+        }
     }
 }
 
 pub(crate) async fn es_response(app: &App, index: &str, operation: &str, body: &Value) -> Result<Value, EsError> {
     let request = app.http.post_es(&format!("{NIXOS_API}/{index}/{operation}"), body);
-    app.http.send(request, 10).await.and_then(|resp| resp.ok()?.json()).map_err(EsError)
+    app.http.send(request, 10).await.and_then(|resp| resp.ok()?.json()).map_err(EsError::Fetch)
 }
 
 pub(crate) async fn es_count(app: &App, index: &str, kind: &str) -> Result<i64, EsError> {
@@ -100,43 +95,29 @@ pub(crate) async fn es_count(app: &App, index: &str, kind: &str) -> Result<i64, 
     data.get("count").and_then(Value::as_i64).filter(|count| *count >= 0).ok_or_else(|| EsError::invalid("count"))
 }
 
-pub(crate) async fn with_nixos_index<F>(app: &App, channel: &str, mut run: impl FnMut(String) -> F) -> String
+pub(crate) async fn with_nixos_index<F>(app: &App, channel: &str, mut run: impl FnMut(String) -> F) -> ToolResult
 where
     F: Future<Output = Result<String, EsError>> + Send,
 {
     let channels = app.caches.channels.resolved(&app.http).await;
     let Some(index) = channels.get(channel) else {
-        return err(format!("Invalid channel '{channel}'. {}", channel_suggestions(&channels, channel).await));
+        return Err(err(format!("Invalid channel '{channel}'. {}", channel_suggestions(&channels, channel))));
     };
     let result = run(index.clone()).await;
     if result.as_ref().is_err_and(EsError::is_not_found) {
         app.caches.channels.refresh_after_404(index).await;
         let updated = app.caches.channels.resolved(&app.http).await;
         if let Some(index) = updated.get(channel) {
-            return run(index.clone()).await.unwrap_or_else(err);
+            return run(index.clone()).await.map_err(ToolError::from);
         }
     }
-    result.unwrap_or_else(err)
+    result.map_err(ToolError::from)
 }
 
-fn is_release(name: &str) -> bool {
-    let digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
-    name.split_once('.').is_some_and(|(major, minor)| digits(major) && digits(minor))
-}
+const BRANCH_REV_CONCURRENCY: usize = 8;
 
-/// Map a channel name to its nixpkgs branch for commit lookups.
-fn channel_to_branch(name: &str, index: &str) -> String {
-    if name.contains("unstable") || index.contains("unstable") {
-        return "nixos-unstable".to_owned();
-    }
-    if name == "stable" || name == "beta" {
-        // Resolve to the release version indirectly via the ES index name.
-        return match index.split('-').nth(3) {
-            Some(version) if is_release(version) => format!("nixos-{version}"),
-            _ => String::new(),
-        };
-    }
-    if is_release(name) { format!("nixos-{name}") } else { String::new() }
+fn index_channel(index: &str) -> Option<&str> {
+    index.split_once("-nixos-").map(|(_, channel)| channel)
 }
 
 /// The commit embedded in an unstable ES index name, if any.
@@ -155,16 +136,14 @@ enum Revision {
     Unknown,
 }
 
-async fn channel_revision(app: &App, name: &str, index: &str) -> Revision {
-    if let Some(target) = app.caches.channels.indexed_target(index).await
-        && let Some(commit) = embedded_commit(&target)
-    {
+async fn channel_revision(app: &App, listing: &ChannelListing, index: &str) -> Revision {
+    if let Some(commit) = listing.indexed_target(index).and_then(embedded_commit) {
         return Revision::Indexed(commit.to_owned());
     }
-    let branch = channel_to_branch(name, index);
-    if branch.is_empty() {
+    let Some(channel) = index_channel(index) else {
         return Revision::Unknown;
-    }
+    };
+    let branch = format!("nixos-{channel}");
     let cached = app.caches.branch_revs.lock().await.get(&branch).cloned();
     if let Some((rev, at)) = &cached
         && at.elapsed() < BRANCH_REV_TTL
@@ -189,46 +168,54 @@ async fn channel_revision(app: &App, name: &str, index: &str) -> Revision {
     cached.map_or(Revision::Unknown, |(rev, _)| Revision::BranchHead(rev))
 }
 
-/// List available NixOS channels with status, document counts, and HEAD commit.
-pub async fn list_channels(app: &App) -> String {
-    let channels = &app.caches.channels;
-    let configured = channels.resolved(&app.http).await;
-    let available = channels.available(&app.http).await;
+/// List available NixOS channels with status, document counts, and revisions.
+pub async fn list_channels(app: &App) -> ToolResult {
+    let listing = app.caches.channels.listing(&app.http).await;
+    let listing = listing.as_ref();
+    let indexes: BTreeSet<_> = listing.resolved.values().cloned().collect();
+    let revisions: HashMap<_, _> = stream::iter(indexes)
+        .map(|index| async move {
+            let revision = channel_revision(app, listing, &index).await;
+            (index, revision)
+        })
+        .buffer_unordered(BRANCH_REV_CONCURRENCY)
+        .collect()
+        .await;
     let mut results = Vec::new();
-    if channels.using_fallback().await {
-        results.push("WARNING: Using fallback channels (API discovery failed)\n".to_owned());
+    if listing.using_fallback {
+        results.push("WARNING: Using fallback channels (no usable search aliases discovered)\n".to_owned());
     }
     results.push("NixOS Channels:\n".to_owned());
 
-    let mut names: Vec<_> = configured.iter().collect();
-    names.sort();
-    for (name, index) in names {
-        let doc_count = available.get(index);
-        let status = if doc_count.is_some() { "Available" } else { "Unavailable" };
-        let mut label = format!("* {name}");
-        if name == "stable"
-            && let Some(version) = index.split('-').nth(3)
-        {
-            label = format!("* {name} (current: {version})");
-        }
+    let mut channels: Vec<_> = listing.resolved.iter().collect();
+    channels.sort_unstable();
+    for (name, index) in channels {
+        let channel = index_channel(index);
+        let label = match (name.as_str(), channel) {
+            ("stable", Some(version)) => format!("* {name} (current: {version})"),
+            _ => format!("* {name}"),
+        };
         results.push(format!("{label} -> {index}"));
-        results.push(format!("  Status: {status} ({})", doc_count.map_or("Unknown", String::as_str)));
-        let revision = channel_revision(app, name, index).await;
-        let branch = channel_to_branch(name, index);
-        if !branch.is_empty() {
-            results.push(format!("  Branch: {branch}"));
+        let status = match listing.counts.get(index) {
+            Some(count) => format!("  Status: Available ({} documents)", crate::text::commas(*count)),
+            None => "  Status: Unknown (document count unavailable)".to_owned(),
+        };
+        results.push(status);
+        if let Some(channel) = channel {
+            results.push(format!("  Branch: nixos-{channel}"));
         }
-        match revision {
-            Revision::Indexed(rev) => results.push(format!("  Revision (indexed): {rev}")),
-            Revision::BranchHead(rev) => {
+        match revisions.get(index.as_str()) {
+            Some(Revision::Indexed(rev)) => results.push(format!("  Revision (indexed): {rev}")),
+            Some(Revision::BranchHead(rev)) => {
                 results.push(format!("  Branch HEAD: {rev} (upstream; may be ahead of indexed data)"));
             }
-            Revision::Unknown => {}
+            Some(Revision::Unknown) | None => {}
         }
         results.push(String::new());
     }
     results.push(
-        "Note: 'stable' always points to current stable release. \
+        "Note: 'stable' selects the newest confirmed release with a search index; \
+         'beta' selects the newest numbered release index even before the final release. \
          'Revision (indexed)' is the exact commit the search index was built from \
          (safe to compare against `nix_versions`). 'Branch HEAD' is the upstream \
          branch tip, fetched best-effort from GitHub and cached for up to \
@@ -236,77 +223,9 @@ pub async fn list_channels(app: &App) -> String {
          indexed data or a few minutes stale from the upstream ref."
             .to_owned(),
     );
-    crate::text::strip(&results.join("\n")).to_owned()
+    Ok(crate::text::strip(&results.join("\n")).to_owned())
 }
 
-/// Search a cached HTML option catalogue, ranked by match quality.
-pub async fn search_html_options(app: &App, source: HtmlSource, query: &str, limit: i64) -> String {
-    let options = match app.caches.html_options(&app.http, source).await {
-        Ok(options) => options,
-        Err(failure) => return err(failure),
-    };
-    let display_name = source.display_name();
-    let mut matches: Vec<(i32, String, &HtmlOption)> = options
-        .iter()
-        .filter_map(|opt| {
-            let score = score_option_match(&opt.name, &opt.description, query);
-            (score != 0).then(|| (score, casefold(&opt.name), opt))
-        })
-        .collect();
-    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    matches.truncate(limit as usize);
-    if matches.is_empty() {
-        return format!("No {display_name} options found matching '{query}'");
-    }
-    let mut results = vec![format!("Found {} {display_name} options matching '{query}':\n", matches.len())];
-    for (_, _, opt) in matches {
-        results.push(format!("* {}", opt.name));
-        if !opt.r#type.is_empty() {
-            results.push(format!("  Type: {}", opt.r#type));
-        }
-        if !opt.description.is_empty() {
-            results.push(format!("  {}", opt.description));
-        }
-        results.push(String::new());
-    }
-    crate::text::strip(&results.join("\n")).to_owned()
-}
-
-/// Get detailed info for an option in a cached HTML catalogue.
-pub async fn info_html_options(app: &App, source: HtmlSource, name: &str) -> String {
-    let options = match app.caches.html_options(&app.http, source).await {
-        Ok(options) => options,
-        Err(failure) => return err(failure),
-    };
-    if let Some(opt) = options.iter().find(|opt| opt.name == name) {
-        let mut info = vec![format!("Option: {name}")];
-        if !opt.r#type.is_empty() {
-            info.push(format!("Type: {}", opt.r#type));
-        }
-        if !opt.description.is_empty() {
-            info.push(format!("Description: {}", opt.description));
-        }
-        return info.join("\n");
-    }
-    let name_cf = casefold(name);
-    let mut suggestions: Vec<(String, &str)> = options
-        .iter()
-        .filter_map(|opt| {
-            let folded = casefold(&opt.name);
-            folded.contains(&name_cf).then_some((folded, opt.name.as_str()))
-        })
-        .collect();
-    suggestions.sort();
-    let similar: Vec<&str> = suggestions.into_iter().take(5).map(|(_, name)| name).collect();
-    if similar.is_empty() {
-        return error(format!("Option '{name}' not found"), "NOT_FOUND");
-    }
-    error(format!("Option '{name}' not found. Similar: {}", similar.join(", ")), "NOT_FOUND")
-}
-
-/// Top-level category of a dotted option path, or `None` for options that are
-/// not part of a category (dot-less names, or attribute names that are not
-/// plain lowercase identifiers). Shared by stats and browse.
 fn option_category(name: &str) -> Option<&str> {
     let (cat, _) = name.split_once('.')?;
     let mut chars = cat.chars();
@@ -316,64 +235,30 @@ fn option_category(name: &str) -> Option<&str> {
     (cat.chars().count() > 1 && identifier && lower).then_some(cat)
 }
 
-fn count_categories(options: &[HtmlOption]) -> Vec<(String, i64)> {
-    tally(options.iter().filter_map(|opt| option_category(&opt.name)))
+fn html_catalogue(options: &[OptionDoc], source: HtmlSource) -> Catalogue<'_> {
+    let mut catalogue = Catalogue::new(options, source.display_name());
+    catalogue.category = option_category;
+    catalogue
 }
 
-/// Get option counts and top categories for a cached HTML catalogue.
-pub async fn stats_html_options(app: &App, source: HtmlSource) -> String {
-    let options = match app.caches.html_options(&app.http, source).await {
-        Ok(options) => options,
-        Err(failure) => return err(failure),
-    };
-    let categories = count_categories(&options);
-    let mut result = vec![
-        format!("{} Statistics:", source.display_name()),
-        format!("* Total options: {}", commas(options.len() as i64)),
-        format!("* Categories: {}", categories.len()),
-        "* Top categories:".to_owned(),
-    ];
-    for (cat, count) in by_count(categories).into_iter().take(5) {
-        result.push(format!("  - {cat}: {}", commas(count)));
-    }
-    result.join("\n")
+pub async fn search_html_options(app: &App, source: HtmlSource, query: &str, limit: i64) -> ToolResult {
+    let options = app.caches.html_options(&app.http, source).await.map_err(err)?;
+    html_catalogue(&options, source).search(query, query, limit)
 }
 
-/// Browse Home Manager or nix-darwin options by prefix, or list categories.
-pub async fn browse_options(app: &App, source: HtmlSource, prefix: &str) -> String {
-    let options = match app.caches.html_options(&app.http, source).await {
-        Ok(options) => options,
-        Err(failure) => return err(failure),
-    };
-    let source_name = source.display_name();
-    if prefix.is_empty() {
-        let categories = count_categories(&options);
-        let mut results = vec![format!("{source_name} categories ({} total):\n", categories.len())];
-        for (cat, count) in by_count_then_key(categories) {
-            results.push(format!("* {cat} ({count} options)"));
-        }
-        return results.join("\n");
-    }
-    let dotted = format!("{prefix}.");
-    let mut matches: Vec<&HtmlOption> =
-        options.iter().filter(|opt| opt.name == prefix || opt.name.starts_with(&dotted)).collect();
-    if matches.is_empty() {
-        return format!("No {source_name} options found with prefix '{prefix}'");
-    }
-    let mut results =
-        vec![format!("{source_name} options with prefix '{prefix}' ({} found):\n", commas(matches.len() as i64))];
-    matches.sort_by(|a, b| a.name.cmp(&b.name));
-    for opt in matches.iter().take(BROWSE_DISPLAY_LIMIT) {
-        results.push(format!("* {}", opt.name));
-        if !opt.description.is_empty() {
-            results.push(format!("  {}", opt.description));
-        }
-        results.push(String::new());
-    }
-    if matches.len() > BROWSE_DISPLAY_LIMIT {
-        results.push(format!("... and {} more options", commas((matches.len() - BROWSE_DISPLAY_LIMIT) as i64)));
-    }
-    crate::text::strip(&results.join("\n")).to_owned()
+pub async fn info_html_options(app: &App, source: HtmlSource, name: &str) -> ToolResult {
+    let options = app.caches.html_options(&app.http, source).await.map_err(err)?;
+    html_catalogue(&options, source).info(name, name)
+}
+
+pub async fn stats_html_options(app: &App, source: HtmlSource) -> ToolResult {
+    let options = app.caches.html_options(&app.http, source).await.map_err(err)?;
+    html_catalogue(&options, source).stats()
+}
+
+pub async fn browse_options(app: &App, source: HtmlSource, prefix: &str, limit: i64) -> ToolResult {
+    let options = app.caches.html_options(&app.http, source).await.map_err(err)?;
+    html_catalogue(&options, source).browse(prefix, limit)
 }
 
 #[cfg(test)]
@@ -381,11 +266,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn branches_follow_channels() {
-        assert_eq!(channel_to_branch("unstable", "latest-1-nixos-unstable"), "nixos-unstable");
-        assert_eq!(channel_to_branch("stable", "latest-50-nixos-26.05"), "nixos-26.05");
-        assert_eq!(channel_to_branch("25.11", "latest-48-nixos-25.11"), "nixos-25.11");
-        assert_eq!(channel_to_branch("stable", "weird"), "");
+    fn index_names_identify_channels() {
+        assert_eq!(index_channel("latest-1-nixos-unstable"), Some("unstable"));
+        assert_eq!(index_channel("latest-50-nixos-26.05"), Some("26.05"));
+        assert_eq!(index_channel("weird"), None);
     }
 
     #[test]

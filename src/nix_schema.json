@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "properties": {
     "action": {
-      "description": "One of: search, info, stats, browse, channels, flake-inputs, cache, store. Use browse for an option prefix or Noogle hierarchy. Legacy alias: options.",
+      "description": "Operation to run. Use browse for an option prefix or Noogle hierarchy.",
       "type": "string"
     },
     "query": {
@@ -12,13 +12,11 @@
       "type": "string"
     },
     "source": {
-      "default": "nixos",
-      "description": "Source: nixos, home-manager, darwin, flakes, flakehub, nixvim, nvf, wiki, nix-dev, noogle, nixhub, microvm, flake-parts, nur, nix-locate or pinned. For flake-inputs, legacy directory paths are also accepted.",
+      "description": "Data source. Use flake_dir, not source, to select a local project.",
       "type": "string"
     },
     "type": {
-      "default": "packages",
-      "description": "NixOS search: packages, options, programs, flakes. NixOS info: package, option. Flake-inputs: list, ls, read, lock. Store: ls, read.",
+      "description": "NixOS search: packages, options, programs, flakes. NixOS info: package, option. Flake-inputs: list (default), ls, read, lock. Store: ls, read.",
       "type": "string"
     },
     "channel": {
@@ -26,8 +24,7 @@
       "type": "string"
     },
     "limit": {
-      "default": 20,
-      "description": "Max results. 1-100 (or 1-2000 for flake-inputs/store read).",
+      "description": "Max results (1-100, default 20). For flake-inputs/store read, max lines (1-2000, default 500).",
       "type": "integer"
     },
     "version": {

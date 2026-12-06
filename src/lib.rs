@@ -12,6 +12,7 @@ pub mod http;
 pub mod server;
 pub mod sources;
 pub mod text;
+pub mod tool_error;
 
 use caches::Caches;
 use http::Http;

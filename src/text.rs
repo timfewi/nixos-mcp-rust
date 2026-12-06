@@ -7,15 +7,6 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde_json::Value;
 
-pub fn error(msg: impl std::fmt::Display, code: &str) -> String {
-    format!("Error ({code}): {msg}")
-}
-
-/// `error` with the default `ERROR` code.
-pub fn err(msg: impl std::fmt::Display) -> String {
-    error(msg, "ERROR")
-}
-
 pub fn casefold(value: &str) -> String {
     caseless::default_case_fold_str(value)
 }
@@ -82,40 +73,15 @@ pub fn format_size(size: u64) -> String {
     }
 }
 
-/// Python `repr()` of a string, as echoed by path error messages.
-pub fn py_repr(value: &str) -> String {
-    let quote = if value.contains('\'') && !value.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(quote);
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
 /// Field as `&str`; absent, null and non-string values read as empty.
 pub fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `str(value)` for JSON scalars that are interpolated unconditionally.
-pub fn display(value: &Value) -> String {
+/// Show string fields unquoted and use JSON syntax for other values.
+pub fn json_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
         other => other.to_string(),
     }
 }
@@ -133,7 +99,7 @@ pub fn truthy(value: &Value) -> bool {
 }
 
 pub fn strings(value: Option<&Value>) -> Vec<String> {
-    value.and_then(Value::as_array).map_or_else(Vec::new, |items| items.iter().map(display).collect())
+    value.and_then(Value::as_array).map_or_else(Vec::new, |items| items.iter().map(json_text).collect())
 }
 
 /// `datetime.fromisoformat` for the timestamps upstream APIs emit. Offsets are
@@ -227,13 +193,6 @@ mod tests {
     fn ellipsize_counts_characters() {
         assert_eq!(ellipsize("äöü", 3), "äöü");
         assert_eq!(ellipsize("äöüx", 3), "äöü...");
-    }
-
-    #[test]
-    fn py_repr_matches_python_quoting() {
-        assert_eq!(py_repr("abc"), "'abc'");
-        assert_eq!(py_repr("it's"), "\"it's\"");
-        assert_eq!(py_repr("a'b\"c\n"), "'a\\'b\"c\\n'");
     }
 
     #[test]

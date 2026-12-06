@@ -1,35 +1,37 @@
 //! Local flake inputs, via `nix flake archive` and direct store reads.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::Read;
-use std::path::{Component, Path};
+use std::fs::{self, File, Metadata};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::process::Command;
+use tokio::{process::Command, sync::Mutex};
 
-use super::store::{Listing, ReadError, read_text, render_read, scan_directory, too_large, validate_store_path};
+use super::store::{
+    ReadError, StorePathError, io_error, read_text, render_read, resolve_store_path, scan_directory, too_large,
+};
+use crate::App;
 use crate::config::MAX_FILE_SIZE;
-use crate::text::{error, format_size, str_of, strings, strip, truthy};
+use crate::text::{format_size, str_of, strings, strip, truthy};
+use crate::tool_error::{ToolError, ToolResult, error};
 
 const NIX_TIMEOUT: Duration = Duration::from_secs(60);
+const ARCHIVE_CACHE_CAPACITY: usize = 32;
 
-fn nix_available() -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(dir.join("nix"))
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-    })
+enum NixRunError {
+    Missing,
+    Failed(String),
 }
 
-/// Run a nix command with a timeout. The child is killed when the future is
-/// dropped, which covers both the timeout and client cancellation.
-async fn run_nix(args: &[&str], cwd: &str) -> Result<String, String> {
+/// The child is killed when the future is dropped, including on timeout or client cancellation.
+async fn run_nix(args: &[&str], cwd: &Path) -> Result<String, NixRunError> {
     let child = Command::new("nix")
         .args(["--extra-experimental-features", "nix-command flakes"])
         .args(args)
@@ -40,30 +42,147 @@ async fn run_nix(args: &[&str], cwd: &str) -> Result<String, String> {
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(NIX_TIMEOUT, child).await {
-        Err(_) => Err("Command timed out".to_owned()),
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Err("nix command not found".to_owned()),
-        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(NixRunError::Failed("Command timed out".to_owned())),
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => Err(NixRunError::Missing),
+        Ok(Err(err)) => Err(NixRunError::Failed(err.to_string())),
         Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-        Ok(Ok(output)) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+        Ok(Ok(output)) => Err(NixRunError::Failed(String::from_utf8_lossy(&output.stderr).into_owned())),
     }
 }
 
-/// Run `nix flake archive --json`.
-async fn flake_data(flake_dir: &str) -> Result<Value, String> {
-    if !Path::new(flake_dir).join("flake.nix").is_file() {
-        return Err(format!("Not a flake directory: {flake_dir} (no flake.nix found)"));
+struct FlakeArchive {
+    path: String,
+    inputs: BTreeMap<String, String>,
+}
+
+impl FlakeArchive {
+    async fn is_materialized(self: &Arc<Self>) -> Result<bool, ToolError> {
+        let archive = self.clone();
+        tokio::task::spawn_blocking(move || {
+            Path::new(&archive.path).exists() && archive.inputs.values().all(|path| Path::new(path).exists())
+        })
+        .await
+        .map_err(|err| error(err, "FLAKE_ERROR"))
     }
-    let stdout =
-        run_nix(&["flake", "archive", "--json", "--no-write-lock-file"], flake_dir).await.map_err(|stderr| {
-            if stderr.to_lowercase().contains("experimental feature") {
-                "Flakes not enabled. Enable with: nix-command flakes experimental features".to_owned()
-            } else if stderr.contains("does not provide attribute") {
-                format!("Invalid flake: {}", strip(&stderr))
-            } else {
-                format!("Failed to get flake inputs: {}", strip(&stderr))
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    device: u64,
+    inode: u64,
+    size: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: Metadata) -> Option<Self> {
+        metadata.is_file().then_some(Self {
+            modified: metadata.modified().ok()?,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ArchiveStamp {
+    flake: FileStamp,
+    lock: FileStamp,
+}
+
+impl ArchiveStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let flake = FileStamp::from_metadata(fs::metadata(path.join("flake.nix")).ok()?)?;
+        let lock = FileStamp::from_metadata(fs::metadata(path.join("flake.lock")).ok()?)?;
+        Some(Self { flake, lock })
+    }
+
+    async fn for_dir(path: PathBuf) -> Result<Option<Self>, ToolError> {
+        tokio::task::spawn_blocking(move || Self::read(&path)).await.map_err(|err| error(err, "FLAKE_ERROR"))
+    }
+}
+
+type ArchiveSlot = Arc<Mutex<Option<(ArchiveStamp, Arc<FlakeArchive>)>>>;
+
+#[derive(Default)]
+pub(crate) struct FlakeArchiveCache {
+    entries: Mutex<IndexMap<PathBuf, ArchiveSlot>>,
+}
+
+impl FlakeArchiveCache {
+    async fn load(&self, flake_dir: &str) -> Result<Arc<FlakeArchive>, ToolError> {
+        self.load_with(flake_dir, archive_flake).await
+    }
+
+    async fn load_with(
+        &self,
+        flake_dir: &str,
+        archive: impl AsyncFnOnce(&Path) -> Result<FlakeArchive, ToolError>,
+    ) -> Result<Arc<FlakeArchive>, ToolError> {
+        let path = PathBuf::from(flake_dir);
+        let path = tokio::task::spawn_blocking(move || {
+            let canonical = fs::canonicalize(&path).map_err(|err| {
+                error(format!("Cannot resolve flake directory {}: {err}", path.display()), "FLAKE_ERROR")
+            })?;
+            if !canonical.join("flake.nix").is_file() {
+                return Err(error(
+                    format!("Not a flake directory: {} (no flake.nix found)", path.display()),
+                    "FLAKE_ERROR",
+                ));
             }
-        })?;
-    serde_json::from_str(&stdout).map_err(|err| format!("Failed to parse flake archive output: {err}"))
+            Ok(canonical)
+        })
+        .await
+        .map_err(|err| error(err, "FLAKE_ERROR"))??;
+        let slot = {
+            let mut entries = self.entries.lock().await;
+            if let Some(slot) = entries.get(&path) {
+                slot.clone()
+            } else {
+                if entries.len() == ARCHIVE_CACHE_CAPACITY {
+                    entries.shift_remove_index(0);
+                }
+                entries.entry(path.clone()).or_default().clone()
+            }
+        };
+        let mut entry = slot.lock().await;
+        let before = ArchiveStamp::for_dir(path.clone()).await?;
+        if let Some((stamp, data)) = entry.as_ref()
+            && before.as_ref() == Some(stamp)
+            && data.is_materialized().await?
+        {
+            return Ok(data.clone());
+        }
+        *entry = None;
+        let data = Arc::new(archive(&path).await?);
+        if let Some(stamp) = before
+            && ArchiveStamp::for_dir(path).await?.as_ref() == Some(&stamp)
+        {
+            *entry = Some((stamp, data.clone()));
+        }
+        Ok(data)
+    }
+}
+
+async fn archive_flake(path: &Path) -> Result<FlakeArchive, ToolError> {
+    let stdout = run_nix(&["flake", "archive", "--json", "--no-write-lock-file"], path).await.map_err(|failure| {
+        let NixRunError::Failed(stderr) = failure else { return nix_missing() };
+        let message = if stderr.to_lowercase().contains("experimental feature") {
+            "Flakes not enabled. Enable with: nix-command flakes experimental features".to_owned()
+        } else if stderr.contains("does not provide attribute") {
+            format!("Invalid flake: {}", strip(&stderr))
+        } else {
+            format!("Failed to get flake inputs: {}", strip(&stderr))
+        };
+        error(message, "FLAKE_ERROR")
+    })?;
+    let data: Value = serde_json::from_str(&stdout)
+        .map_err(|err| error(format!("Failed to parse flake archive output: {err}"), "FLAKE_ERROR"))?;
+    let mut inputs = BTreeMap::new();
+    flatten_inputs(&data, "", &mut inputs);
+    let path = data.get("path").and_then(Value::as_str).map_or_else(|| path.display().to_string(), str::to_owned);
+    Ok(FlakeArchive { path, inputs })
 }
 
 #[derive(Deserialize)]
@@ -128,7 +247,7 @@ impl LockFile {
     }
 }
 
-async fn load_lock(flake_dir: &str) -> Result<LockFile, String> {
+async fn load_lock(flake_dir: &str) -> Result<LockFile, ToolError> {
     let path = Path::new(flake_dir).join("flake.lock");
     tokio::task::spawn_blocking(move || {
         let mut bytes = Vec::new();
@@ -171,7 +290,7 @@ fn pin_details(locked: &Value) -> Vec<String> {
     lines
 }
 
-fn format_lock_input(lock: &LockFile, name: &str) -> Result<String, String> {
+fn format_lock_input(lock: &LockFile, name: &str) -> ToolResult {
     let Some((input, node)) = lock.lookup(name) else {
         return Err(error(format!("Input '{name}' could not be resolved in flake.lock"), "NOT_FOUND"));
     };
@@ -191,24 +310,21 @@ fn format_lock_input(lock: &LockFile, name: &str) -> Result<String, String> {
 }
 
 /// Inspect the local lock without evaluating the flake or materializing its inputs.
-pub async fn flake_inputs_lock(flake_dir: &str, query: &str, limit: usize) -> String {
-    let lock = match load_lock(flake_dir).await {
-        Ok(lock) => lock,
-        Err(failure) => return failure,
-    };
+pub async fn flake_inputs_lock(flake_dir: &str, query: &str, limit: usize) -> ToolResult {
+    let lock = load_lock(flake_dir).await?;
     if !query.is_empty() {
-        return format_lock_input(&lock, query).unwrap_or_else(|failure| failure);
+        return format_lock_input(&lock, query);
     }
     let root = &lock.nodes[&lock.root];
     let count = root.inputs.len();
     let mut lines = vec![format!("Locked flake inputs ({count} direct inputs)")];
     for name in root.inputs.keys().take(limit) {
-        lines.push(format_lock_input(&lock, name).unwrap_or_else(|failure| failure));
+        lines.push(format_lock_input(&lock, name)?);
     }
     if count > limit {
         lines.push(format!("... and {} more inputs", count - limit));
     }
-    lines.join("\n\n")
+    Ok(lines.join("\n\n"))
 }
 
 const PINNED_PACKAGE: &str = r#"
@@ -251,7 +367,7 @@ fn is_full_revision(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn pinned_expression(locked: &Value, attr: &str, system: &str) -> Result<String, String> {
+fn pinned_expression(locked: &Value, attr: &str, system: &str) -> ToolResult {
     let unsupported = || error("Expected a locked nixpkgs-compatible source with an immutable pin", "FLAKE_ERROR");
     let mut fetch_attrs = locked.as_object().cloned().ok_or_else(unsupported)?;
     let kind = str_of(locked, "type");
@@ -289,24 +405,15 @@ fn pinned_expression(locked: &Value, attr: &str, system: &str) -> Result<String,
 }
 
 /// Evaluate an exact package attribute from a nixpkgs-compatible locked input.
-pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str) -> String {
-    let lock = match load_lock(flake_dir).await {
-        Ok(lock) => lock,
-        Err(failure) => return failure,
-    };
+pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str) -> ToolResult {
+    let lock = load_lock(flake_dir).await?;
     let Some((_, node)) = lock.lookup(input) else {
-        return error(format!("Input '{input}' could not be resolved in flake.lock"), "NOT_FOUND");
+        return Err(error(format!("Input '{input}' could not be resolved in flake.lock"), "NOT_FOUND"));
     };
     let Some(locked) = &node.locked else {
-        return error(format!("Input '{input}' has no locked source in flake.lock"), "FLAKE_ERROR");
+        return Err(error(format!("Input '{input}' has no locked source in flake.lock"), "FLAKE_ERROR"));
     };
-    let expression = match pinned_expression(locked, attr, system) {
-        Ok(expression) => expression,
-        Err(failure) => return failure,
-    };
-    if !nix_available() {
-        return nix_missing();
-    }
+    let expression = pinned_expression(locked, attr, system)?;
     let output = run_nix(
         &[
             "eval",
@@ -318,28 +425,24 @@ pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str)
             "--expr",
             &expression,
         ],
-        flake_dir,
+        Path::new(flake_dir),
     )
-    .await;
-    let data: Value = match output {
-        Ok(output) => match serde_json::from_str(&output) {
-            Ok(data) => data,
-            Err(failure) => return error(format!("Invalid package data from nix eval: {failure}"), "FLAKE_ERROR"),
-        },
-        Err(failure) => {
-            return error(
-                format!("Could not evaluate pinned nixpkgs input '{input}': {}", strip(&failure)),
-                "FLAKE_ERROR",
-            );
+    .await
+    .map_err(|failure| match failure {
+        NixRunError::Missing => nix_missing(),
+        NixRunError::Failed(stderr) => {
+            error(format!("Could not evaluate pinned nixpkgs input '{input}': {}", strip(&stderr)), "FLAKE_ERROR")
         }
-    };
+    })?;
+    let data: Value = serde_json::from_str(&output)
+        .map_err(|failure| error(format!("Invalid package data from nix eval: {failure}"), "FLAKE_ERROR"))?;
     if data.is_null() {
-        return error(format!("Attribute '{attr}' not found in pinned input '{input}' for {system}"), "NOT_FOUND");
+        return Err(error(format!("Attribute '{attr}' not found in pinned input '{input}' for {system}"), "NOT_FOUND"));
     }
     if data.get("isPackage").and_then(Value::as_bool) != Some(true) {
-        return error(format!("Attribute '{attr}' in pinned input '{input}' is not a package"), "NOT_FOUND");
+        return Err(error(format!("Attribute '{attr}' in pinned input '{input}' is not a package"), "NOT_FOUND"));
     }
-    format_pinned_package(&data, locked, attr, input, system)
+    Ok(format_pinned_package(&data, locked, attr, input, system))
 }
 
 fn format_pinned_package(data: &Value, locked: &Value, attr: &str, input: &str, system: &str) -> String {
@@ -403,155 +506,242 @@ pub fn flatten_inputs(data: &Value, prefix: &str, result: &mut BTreeMap<String, 
     }
 }
 
-async fn load_inputs(flake_dir: &str) -> Result<BTreeMap<String, String>, String> {
-    let data = flake_data(flake_dir).await.map_err(|message| error(message, "FLAKE_ERROR"))?;
-    let mut inputs = BTreeMap::new();
-    flatten_inputs(&data, "", &mut inputs);
-    Ok(inputs)
-}
-
-fn missing_input(name: &str, inputs: &BTreeMap<String, String>) -> String {
+fn missing_input(name: &str, inputs: &BTreeMap<String, String>) -> ToolError {
     let available: Vec<&str> = inputs.keys().take(10).map(String::as_str).collect();
     let more = if inputs.len() > 10 { format!(" ... and {} more", inputs.len() - 10) } else { String::new() };
     error(format!("Input '{name}' not found. Available: {}{more}", available.join(", ")), "NOT_FOUND")
 }
 
-fn nix_missing() -> String {
+fn nix_missing() -> ToolError {
     error("Nix is not installed or not in PATH", "NIX_NOT_FOUND")
 }
 
 /// List all flake inputs with their store paths.
-pub async fn flake_inputs_list(flake_dir: &str) -> String {
-    if !nix_available() {
-        return nix_missing();
+pub async fn flake_inputs_list(app: &App, flake_dir: &str) -> ToolResult {
+    let archive = app.caches.flake_archives.load(flake_dir).await?;
+    if archive.inputs.is_empty() {
+        return Ok("No inputs found for this flake.".to_owned());
     }
-    let data = match flake_data(flake_dir).await {
-        Ok(data) => data,
-        Err(message) => return error(message, "FLAKE_ERROR"),
-    };
-    let mut inputs = BTreeMap::new();
-    flatten_inputs(&data, "", &mut inputs);
-    if inputs.is_empty() {
-        return "No inputs found for this flake.".to_owned();
-    }
-    let path = data.get("path").and_then(Value::as_str).unwrap_or(flake_dir);
-    let mut lines =
-        vec![format!("Flake inputs ({} found):", inputs.len()), format!("Flake path: {path}"), String::new()];
-    for (name, store_path) in &inputs {
+    let mut lines = vec![
+        format!("Flake inputs ({} found):", archive.inputs.len()),
+        format!("Flake path: {}", archive.path),
+        String::new(),
+    ];
+    for (name, store_path) in &archive.inputs {
         lines.push(format!("* {name}"));
         lines.push(format!("  {store_path}"));
         lines.push(String::new());
     }
-    strip(&lines.join("\n")).to_owned()
+    Ok(strip(&lines.join("\n")).to_owned())
 }
 
-fn ls_target(store_path: &str, input_name: &str, subpath: &str) -> String {
+fn resolve_target(
+    store_path: &str,
+    input_name: &str,
+    subpath: &str,
+    missing_label: &str,
+) -> Result<PathBuf, ToolError> {
     let target = Path::new(store_path).join(subpath);
-    let target_str = target.to_string_lossy();
-    if !validate_store_path(&target_str) {
-        return error("Invalid path: must stay within /nix/store/", "SECURITY_ERROR");
-    }
-    let shown = if subpath.is_empty() { "/" } else { subpath };
-    if !target.exists() {
-        return error(format!("Path not found: {shown} in {input_name}"), "NOT_FOUND");
-    }
-    if !target.is_dir() {
-        return error(format!("Not a directory: {shown} in {input_name}"), "NOT_DIRECTORY");
-    }
-    let listing = match scan_directory(&target) {
-        Ok(listing) => listing,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return error(format!("Permission denied: {shown}"), "PERMISSION_ERROR");
+    match resolve_store_path(&target) {
+        Ok(resolved) => Ok(resolved),
+        Err(StorePathError::OutsideStore) => Err(error("Invalid path: must stay within /nix/store/", "SECURITY_ERROR")),
+        Err(StorePathError::Unavailable(err)) if err.kind() == ErrorKind::NotFound => {
+            Err(error(format!("{missing_label} not found: {subpath} in {input_name}"), "NOT_FOUND"))
         }
-        Err(err) => return error(format!("Cannot list directory: {err}"), "OS_ERROR"),
-    };
-    if listing.is_empty() {
-        return format!("Directory '{shown}' in {input_name} is empty.");
+        Err(StorePathError::Unavailable(err)) => Err(io_error(&err, subpath, "Cannot access path")),
     }
-    let display_path = if subpath.is_empty() { input_name.to_owned() } else { format!("{input_name}:{subpath}") };
-    let mut lines = vec![
-        format!("Contents of {display_path} ({} dirs, {} files):", listing.dirs.len(), listing.files.len()),
-        String::new(),
-    ];
-    lines.extend(listing.dirs.iter().map(|name| format!("  {name}/")));
-    lines.extend(listing.files.iter().map(|(name, size)| Listing::file_line(name, *size)));
-    lines.join("\n")
+}
+
+fn ls_target(store_path: &str, input_name: &str, subpath: &str, limit: usize) -> ToolResult {
+    let shown = if subpath.is_empty() { "/" } else { subpath };
+    let target = resolve_target(store_path, input_name, subpath, "Path")?;
+    let listing = scan_directory(&target).map_err(|err| match err.kind() {
+        ErrorKind::NotADirectory => error(format!("Not a directory: {shown} in {input_name}"), "NOT_DIRECTORY"),
+        ErrorKind::NotFound => error(format!("Path not found: {shown} in {input_name}"), "NOT_FOUND"),
+        _ => io_error(&err, shown, "Cannot list directory"),
+    })?;
+    if listing.is_empty() {
+        return Ok(format!("Directory '{shown}' in {input_name} is empty."));
+    }
+    let label = if subpath.is_empty() { input_name.to_owned() } else { format!("{input_name}:{subpath}") };
+    Ok(listing.render(&label, limit))
 }
 
 /// List directory contents within a flake input (`input` or `input:subpath`).
-pub async fn flake_inputs_ls(flake_dir: &str, query: &str) -> String {
-    if !nix_available() {
-        return nix_missing();
-    }
+pub async fn flake_inputs_ls(app: &App, flake_dir: &str, query: &str, limit: usize) -> ToolResult {
     let (input_name, subpath) = query.split_once(':').unwrap_or((query, ""));
-    let subpath = subpath.trim_start_matches('/');
-    let inputs = match load_inputs(flake_dir).await {
-        Ok(inputs) => inputs,
-        Err(message) => return message,
-    };
-    let Some(store_path) = inputs.get(input_name) else {
-        return missing_input(input_name, &inputs);
-    };
-    let (store_path, input_name, subpath) = (store_path.clone(), input_name.to_owned(), subpath.to_owned());
-    tokio::task::spawn_blocking(move || ls_target(&store_path, &input_name, &subpath))
-        .await
-        .unwrap_or_else(|failure| error(failure, "OS_ERROR"))
+    with_input_path(app, flake_dir, input_name, subpath.trim_start_matches('/'), limit, ls_target).await
 }
 
-fn read_target(store_path: &str, input_name: &str, file_path: &str, limit: usize) -> String {
-    let target = Path::new(store_path).join(file_path);
-    if !validate_store_path(&target.to_string_lossy()) {
-        return error("Invalid path: must stay within /nix/store/", "SECURITY_ERROR");
-    }
-    if !target.exists() {
-        return error(format!("File not found: {file_path} in {input_name}"), "NOT_FOUND");
-    }
+fn read_target(store_path: &str, input_name: &str, file_path: &str, limit: usize) -> ToolResult {
+    let target = resolve_target(store_path, input_name, file_path, "File")?;
     if target.is_dir() {
-        return error(format!("'{file_path}' is a directory. Use type='ls' to list contents."), "IS_DIRECTORY");
+        return Err(error(format!("'{file_path}' is a directory. Use type='ls' to list contents."), "IS_DIRECTORY"));
     }
     match read_text(&target) {
-        Ok((size, text)) => render_read(&format!("{input_name}:{file_path}"), size, &text, limit),
-        Err(ReadError::TooLarge(size)) => too_large(size),
+        Ok((size, text)) => Ok(render_read(&format!("{input_name}:{file_path}"), size, &text, limit)),
+        Err(ReadError::TooLarge(size)) => Err(too_large(size)),
         Err(ReadError::Binary(size)) => {
-            error(format!("Binary file detected: {file_path} ({})", format_size(size)), "BINARY_FILE")
+            Err(error(format!("Binary file detected: {file_path} ({})", format_size(size)), "BINARY_FILE"))
         }
-        Err(ReadError::Access(err)) => error(format!("Cannot access file: {err}"), "OS_ERROR"),
-        Err(ReadError::Read(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            error(format!("Permission denied: {file_path}"), "PERMISSION_ERROR")
+        Err(ReadError::Access(err)) if err.kind() == ErrorKind::NotFound => {
+            Err(error(format!("File not found: {file_path} in {input_name}"), "NOT_FOUND"))
         }
-        Err(ReadError::Read(err)) => error(format!("Cannot read file: {err}"), "OS_ERROR"),
+        Err(ReadError::Access(err)) => Err(io_error(&err, file_path, "Cannot access file")),
+        Err(ReadError::Read(err)) => Err(io_error(&err, file_path, "Cannot read file")),
     }
 }
 
 /// Read a file from a flake input (`input:path/to/file`).
-pub async fn flake_inputs_read(flake_dir: &str, query: &str, limit: usize) -> String {
-    if !nix_available() {
-        return nix_missing();
-    }
+pub async fn flake_inputs_read(app: &App, flake_dir: &str, query: &str, limit: usize) -> ToolResult {
     let Some((input_name, file_path)) = query.split_once(':') else {
-        return error("Read requires 'input:path' format (e.g., 'nixpkgs:flake.nix')", "INVALID_FORMAT");
+        return Err(error("Read requires 'input:path' format (e.g., 'nixpkgs:flake.nix')", "INVALID_FORMAT"));
     };
     let file_path = file_path.trim_start_matches('/');
     if file_path.is_empty() {
-        return error("File path required (e.g., 'nixpkgs:flake.nix')", "INVALID_FORMAT");
+        return Err(error("File path required (e.g., 'nixpkgs:flake.nix')", "INVALID_FORMAT"));
     }
-    let inputs = match load_inputs(flake_dir).await {
-        Ok(inputs) => inputs,
-        Err(message) => return message,
-    };
-    let Some(store_path) = inputs.get(input_name) else {
-        return missing_input(input_name, &inputs);
-    };
-    let (store_path, input_name, file_path) = (store_path.clone(), input_name.to_owned(), file_path.to_owned());
-    tokio::task::spawn_blocking(move || read_target(&store_path, &input_name, &file_path, limit))
+    with_input_path(app, flake_dir, input_name, file_path, limit, read_target).await
+}
+
+async fn with_input_path(
+    app: &App,
+    flake_dir: &str,
+    name: &str,
+    path: &str,
+    limit: usize,
+    inspect: fn(&str, &str, &str, usize) -> ToolResult,
+) -> ToolResult {
+    let archive = app.caches.flake_archives.load(flake_dir).await?;
+    let store_path = archive.inputs.get(name).ok_or_else(|| missing_input(name, &archive.inputs))?.clone();
+    let (name, path) = (name.to_owned(), path.to_owned());
+    tokio::task::spawn_blocking(move || inspect(&store_path, &name, &path, limit))
         .await
-        .unwrap_or_else(|failure| error(failure, "OS_ERROR"))
+        .map_err(|failure| error(failure, "OS_ERROR"))?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FlakeArchive, FlakeArchiveCache, LockFile, flatten_inputs, format_lock_input, format_pinned_package, ls_target,
+        missing_input, pinned_expression,
+    };
+    use crate::text::str_of;
+    use crate::tool_error::{ToolError, error};
     use serde_json::json;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::SystemTime,
+    };
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
+            let path = std::env::temp_dir().join(format!("mcp-nixos-archive-{}-{stamp}", std::process::id()));
+            fs::create_dir(&path)?;
+            let scratch = Self(path);
+            fs::write(scratch.0.join("flake.nix"), "{ outputs = _: {}; }")?;
+            Ok(scratch)
+        }
+
+        fn path(&self) -> Result<&str, &'static str> {
+            self.0.to_str().ok_or("non-UTF8 scratch path")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    async fn archive_stub(path: &Path) -> Result<FlakeArchive, ToolError> {
+        Ok(FlakeArchive { path: path.display().to_string(), inputs: BTreeMap::new() })
+    }
+
+    #[tokio::test]
+    async fn cache_reuses_a_canonical_directory_until_the_lock_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new()?;
+        let flake = scratch.path()?;
+        let alias = scratch.0.join("alias");
+        std::os::unix::fs::symlink(&scratch.0, &alias)?;
+        let alias = alias.to_str().ok_or("non-UTF8 alias")?;
+        let cache = FlakeArchiveCache::default();
+        let unlocked = cache.load_with(flake, archive_stub).await?;
+        let still_unlocked = cache.load_with(alias, archive_stub).await?;
+        assert!(!Arc::ptr_eq(&unlocked, &still_unlocked));
+
+        let lock = scratch.0.join("flake.lock");
+        fs::write(&lock, "first lock")?;
+        let locked = cache.load_with(alias, archive_stub).await?;
+        assert!(!Arc::ptr_eq(&unlocked, &locked));
+        let same = cache.load_with(flake, archive_stub).await?;
+        assert!(Arc::ptr_eq(&locked, &same));
+
+        fs::write(&lock, "updated longer lock")?;
+        let updated = cache.load_with(flake, archive_stub).await?;
+        assert!(!Arc::ptr_eq(&locked, &updated));
+        fs::remove_file(lock)?;
+        let unlocked_again = cache.load_with(flake, archive_stub).await?;
+        assert!(!Arc::ptr_eq(&updated, &unlocked_again));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_rearchives_if_an_input_path_disappears() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new()?;
+        let flake = scratch.path()?;
+        fs::write(scratch.0.join("flake.lock"), "lock")?;
+        let input = scratch.0.join("input");
+        fs::create_dir(&input)?;
+        let cache = FlakeArchiveCache::default();
+        let first = cache
+            .load_with(flake, async |path| {
+                Ok(FlakeArchive {
+                    path: path.display().to_string(),
+                    inputs: BTreeMap::from([("example".to_owned(), input.display().to_string())]),
+                })
+            })
+            .await?;
+        let same = cache.load_with(flake, archive_stub).await?;
+        assert!(Arc::ptr_eq(&first, &same));
+        fs::remove_dir(input)?;
+        let refreshed = cache.load_with(flake, archive_stub).await?;
+        assert!(!Arc::ptr_eq(&same, &refreshed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_errors_and_cancellations_do_not_poison_cache() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new()?;
+        let flake = scratch.path()?;
+        fs::write(scratch.0.join("flake.lock"), "lock")?;
+        let cache = FlakeArchiveCache::default();
+        let failure = cache.load_with(flake, async |_| Err(error("test error", "FLAKE_ERROR"))).await;
+        assert!(failure.is_err());
+
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let abandoned = cache.load_with(flake, async |_| {
+            ready.send(()).map_err(|()| error("loader was not observed", "FLAKE_ERROR"))?;
+            std::future::pending().await
+        });
+        let mut abandoned = Box::pin(abandoned);
+        tokio::select! {
+            result = &mut abandoned => return Err(result.err().ok_or("loader unexpectedly succeeded")?.into()),
+            reached = started => reached?,
+        }
+        drop(abandoned);
+
+        let archive = cache.load_with(flake, archive_stub).await?;
+        let same = cache.load_with(flake, archive_stub).await?;
+        assert!(Arc::ptr_eq(&archive, &same));
+        Ok(())
+    }
 
     fn lock_fixture() -> Result<LockFile, serde_json::Error> {
         serde_json::from_value(json!({"root": "root", "nodes": {
@@ -562,8 +752,8 @@ mod tests {
     }
 
     #[test]
-    fn lock_follows_resolution_uses_root_paths() -> Result<(), String> {
-        let lock = lock_fixture().map_err(|failure| failure.to_string())?;
+    fn lock_follows_resolution_uses_root_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let lock = lock_fixture()?;
         for key in ["parts/nixpkgs", "parts.nixpkgs", "alias"] {
             let (_, node) = lock.lookup(key).ok_or_else(|| format!("missing input {key}"))?;
             let locked = node.locked.as_ref().ok_or_else(|| format!("missing pin for {key}"))?;
@@ -576,8 +766,8 @@ mod tests {
     }
 
     #[test]
-    fn pinned_expression_takes_the_locked_source_and_quotes_attr_as_data() -> Result<(), String> {
-        let lock = lock_fixture().map_err(|failure| failure.to_string())?;
+    fn pinned_expression_takes_the_locked_source_and_quotes_attr_as_data() -> Result<(), Box<dyn std::error::Error>> {
+        let lock = lock_fixture()?;
         let (_, node) = lock.lookup("alias").ok_or("missing alias")?;
         let locked = node.locked.as_ref().ok_or("missing alias pin")?;
         let expression = pinned_expression(locked, "python3Packages.${literal}", "aarch64-linux")?;
@@ -621,12 +811,14 @@ mod tests {
     #[test]
     fn missing_input_lists_ten_then_counts() {
         let inputs: BTreeMap<String, String> = (0..12).map(|i| (format!("i{i:02}"), String::new())).collect();
-        assert!(missing_input("x", &inputs).ends_with("i09 ... and 2 more"));
+        assert!(missing_input("x", &inputs).to_string().ends_with("i09 ... and 2 more"));
     }
 
     #[test]
-    fn traversal_out_of_an_input_is_refused() {
-        let message = ls_target("/nix/store/abc-x", "x", "../../../etc");
-        assert_eq!(message, "Error (SECURITY_ERROR): Invalid path: must stay within /nix/store/");
+    fn listing_requires_a_store_path() {
+        let result = ls_target("/tmp/ordinary-directory", "x", "", 5);
+        assert!(
+            matches!(result, Err(err) if err.to_string() == "Error (SECURITY_ERROR): Invalid path: must stay within /nix/store/")
+        );
     }
 }

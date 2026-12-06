@@ -103,7 +103,13 @@ fn tool_list_is_deterministic_and_cacheable() {
     assert_eq!(names, ["nix", "nix_versions"]);
     assert!(tools[0]["description"].as_str().unwrap().contains("INTENTS"));
     assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tools[0]["inputSchema"]["required"], json!(["action"]));
+    let schema = &tools[0]["inputSchema"];
+    assert_eq!(schema["required"], json!(["action"]));
+    let properties = &schema["properties"];
+    assert!(properties["action"]["enum"].as_array().unwrap().contains(&json!("browse")));
+    assert!(!properties["action"]["enum"].as_array().unwrap().contains(&json!("options")));
+    assert!(properties["source"]["enum"].as_array().unwrap().contains(&json!("pinned")));
+    assert!(properties["type"]["enum"].as_array().unwrap().contains(&json!("read")));
 }
 
 #[test]
@@ -170,6 +176,41 @@ fn bad_arguments_are_tool_text_and_unknown_tools_are_protocol_errors() {
 }
 
 #[test]
+fn invalid_enum_values_and_removed_aliases_are_rejected() {
+    let fixture = offline();
+    let mut server = Server::spawn(&fixture.url);
+    for (id, (args, expected)) in [
+        (json!({"action": "bogus"}), "unknown variant `bogus`"),
+        (json!({"action": "options"}), "unknown variant `options`"),
+        (json!({"action": "flake-inputs", "source": "./project"}), "unknown variant `./project`"),
+        (json!({"action": "search", "type": "bogus"}), "unknown variant `bogus`"),
+        (json!({"action": "flake-inputs", "type": "packages"}), "Type must be one of:"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = server.call(id as u64 + 1, args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains(expected), "{reply}");
+    }
+    assert_eq!(fixture.count("/"), 0);
+}
+
+#[test]
+fn version_not_found_sets_the_error_flag() {
+    let fixture = serve(|_| json_reply(json!([{"version": "2.12"}])));
+    let mut server = Server::spawn(&fixture.url);
+    let args = json!({"package": "hello", "version": "9"});
+    let reply = server.request(1, "tools/call", json!({"name": "nix_versions", "arguments": args}));
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "Error (NOT_FOUND): Version 9 not found for hello\nAvailable: 2.12"
+    );
+    assert_eq!(fixture.count("/v1/pkg"), 1);
+}
+
+#[test]
 fn requests_run_concurrently_on_one_process() {
     let slow = serve(|request| {
         if request.path.contains("wiki") {
@@ -229,7 +270,8 @@ fn store_reads_go_through_the_tool_surface() {
     let mut server = Server::spawn(&fixture.url);
     let reply = server.call(1, json!({"action": "store", "type": "ls", "query": "/etc"}));
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(text, "Error (INVALID_PATH): Invalid store path: must stay within /nix/store/, got '/etc'");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(text, r#"Error (INVALID_PATH): Invalid store path: must stay within /nix/store/, got "/etc""#);
 }
 
 #[test]

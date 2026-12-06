@@ -6,23 +6,16 @@ pub const USER_AGENT: &str = concat!("mcp-nixos/", env!("CARGO_PKG_VERSION"));
 pub const NIXOS_API: &str = "https://search.nixos.org/backend";
 pub const NIXOS_AUTH: (&str, &str) = ("aWVSALXpZv", "X8gPHnzL52wFEekuxsfQ9cSh");
 
-/// Last-resort channel map, used only when alias discovery fails outright.
-/// Hydra retires old `latest-<gen>-nixos-*` aliases, so the cache never memoizes
-/// a fallback result: this map only has to cover a single request during an
-/// upstream blip.
-pub const FALLBACK_CHANNELS: [(&str, &str); 5] = [
-    ("unstable", "latest-50-nixos-unstable"),
-    ("stable", "latest-50-nixos-26.05"),
-    ("26.05", "latest-50-nixos-26.05"),
-    ("25.11", "latest-48-nixos-25.11"),
-    ("beta", "latest-50-nixos-26.05"),
-];
+/// Last-resort aliases, verified against search.nixos.org on 2026-12-06.
+/// Hydra retires old generations, so discovery retries after an outage.
+pub const FALLBACK_UNSTABLE_ALIAS: &str = "latest-53-nixos-unstable";
+pub const FALLBACK_STABLE_ALIAS: &str = "latest-53-nixos-26.11";
 
 /// The print view keeps the complete option catalogue in one document.
 pub const HOME_MANAGER_URL: &str = "https://nix-community.github.io/home-manager/print.html";
 pub const DARWIN_URL: &str = "https://nix-darwin.github.io/nix-darwin/manual/index.html";
 /// Fallback only: the live `latest-<gen>-group-manual` alias is discovered at runtime.
-pub const FLAKE_INDEX: &str = "latest-51-group-manual";
+pub const FLAKE_INDEX: &str = "latest-53-group-manual";
 
 pub const FLAKEHUB_API: &str = "https://api.flakehub.com";
 pub const GITHUB_API: &str = "https://api.github.com";
@@ -46,23 +39,3 @@ pub const MAX_LINE_LIMIT: i64 = 2000;
 /// largest legitimate payload; this exists so a misbehaving upstream cannot
 /// exhaust memory.
 pub const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
-
-/// Known sources, to distinguish them from flake paths.
-pub const KNOWN_SOURCES: [&str; 16] = [
-    "nixos",
-    "home-manager",
-    "darwin",
-    "flakes",
-    "flakehub",
-    "nixvim",
-    "nvf",
-    "wiki",
-    "nix-dev",
-    "noogle",
-    "nixhub",
-    "microvm",
-    "flake-parts",
-    "pinned",
-    "nur",
-    "nix-locate",
-];

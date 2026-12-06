@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::App;
 use crate::config::{CACHE_NIXOS_ORG, NIXHUB_API};
 use crate::http::{FetchError, Response};
-use crate::text::{display, ellipsize, err, error, format_size, parse_iso, str_of, strings, truthy};
+use crate::text::{ellipsize, format_size, json_text, parse_iso, str_of, strings, truthy};
+use crate::tool_error::{ToolError, ToolResult, err, error};
 
 /// Parsed narinfo key fields.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -44,9 +45,9 @@ async fn fetch(app: &App, path: &str, params: &[(&str, &str)], timeout: u64) -> 
     app.http.send(request, timeout).await
 }
 
-/// Map a NixHub response to its JSON or a plain-text error. `name` enables the
+/// Map a NixHub response to its JSON or a tool error. `name` enables the
 /// 400/404 "not found" reading used by the package-specific endpoints.
-fn read(result: Result<Response, FetchError>, name: Option<&str>) -> Result<Value, String> {
+fn read(result: Result<Response, FetchError>, name: Option<&str>) -> Result<Value, ToolError> {
     let describe = |failure: FetchError| match failure {
         FetchError::Timeout => error("NixHub API timed out", "TIMEOUT"),
         FetchError::Parse(msg) => err(msg),
@@ -62,7 +63,7 @@ fn read(result: Result<Response, FetchError>, name: Option<&str>) -> Result<Valu
     response.ok().and_then(|response| response.json()).map_err(describe)
 }
 
-pub async fn fetch_pkg(app: &App, name: &str) -> Result<Value, String> {
+pub async fn fetch_pkg(app: &App, name: &str) -> Result<Value, ToolError> {
     read(fetch(app, "/v1/pkg", &[("name", name)], 15).await, Some(name))
 }
 
@@ -132,31 +133,31 @@ async fn check_system_cache(app: &App, system: &str, info: &Value) -> Vec<String
 }
 
 /// Check binary cache status for a package, per system, concurrently.
-pub async fn check_binary_cache(app: &App, name: &str, version: &str, system: &str) -> String {
+pub async fn check_binary_cache(app: &App, name: &str, version: &str, system: &str) -> ToolResult {
     let wanted = if version.is_empty() { "latest" } else { version };
-    let data = match read(fetch(app, "/v2/resolve", &[("name", name), ("version", wanted)], 15).await, Some(name)) {
-        Ok(data) => data,
-        Err(failure) => return failure,
-    };
-    let pkg_name = data.get("name").map_or_else(|| name.to_owned(), display);
-    let pkg_version = data.get("version").map_or_else(|| version.to_owned(), display);
+    let data = read(fetch(app, "/v2/resolve", &[("name", name), ("version", wanted)], 15).await, Some(name))?;
+    let pkg_name = data.get("name").map_or_else(|| name.to_owned(), json_text);
+    let pkg_version = data.get("version").map_or_else(|| version.to_owned(), json_text);
     let empty = serde_json::Map::new();
     let systems_data = match data.get("systems") {
         None => &empty,
         Some(Value::Object(systems)) => systems,
-        Some(_) => return error("Invalid systems data from NixHub", "API_ERROR"),
+        Some(_) => return Err(error("Invalid systems data from NixHub", "API_ERROR")),
     };
 
     let mut systems: Vec<_> = systems_data.iter().filter(|(_, info)| info.is_object()).collect();
     if systems.is_empty() {
-        return error(format!("No systems found for {name}@{pkg_version}"), "NOT_FOUND");
+        return Err(error(format!("No systems found for {name}@{pkg_version}"), "NOT_FOUND"));
     }
     if !system.is_empty() {
         systems.retain(|(sys_name, _)| sys_name.as_str() == system);
         if systems.is_empty() {
             let mut available: Vec<&str> = systems_data.keys().map(String::as_str).collect();
             available.sort_unstable();
-            return error(format!("System '{system}' not available. Available: {}", available.join(", ")), "NOT_FOUND");
+            return Err(error(
+                format!("System '{system}' not available. Available: {}", available.join(", ")),
+                "NOT_FOUND",
+            ));
         }
     }
 
@@ -167,22 +168,19 @@ pub async fn check_binary_cache(app: &App, name: &str, version: &str, system: &s
     ];
     let checks = systems.into_iter().map(|(sys_name, path)| check_system_cache(app, sys_name, path));
     results.extend(join_all(checks).await.into_iter().flatten());
-    crate::text::strip(&results.join("\n")).to_owned()
+    Ok(crate::text::strip(&results.join("\n")).to_owned())
 }
 
 /// Search packages via the NixHub API.
-pub async fn search_nixhub(app: &App, query: &str, limit: i64) -> String {
-    let data = match read(fetch(app, "/v2/search", &[("q", query)], 15).await, None) {
-        Ok(data) => data,
-        Err(failure) => return failure,
-    };
+pub async fn search_nixhub(app: &App, query: &str, limit: i64) -> ToolResult {
+    let data = read(fetch(app, "/v2/search", &[("q", query)], 15).await, None)?;
     // v2/search returns {"query": "...", "total_results": N, "results": [...]}.
     let packages = data.get("results").unwrap_or(&data).as_array().map_or(&[][..], Vec::as_slice);
     if packages.is_empty() {
-        return format!("No packages found on NixHub matching '{query}'");
+        return Ok(format!("No packages found on NixHub matching '{query}'"));
     }
     let packages = &packages[..packages.len().min(limit as usize)];
-    let total = data.get("total_results").map_or_else(|| packages.len().to_string(), display);
+    let total = data.get("total_results").map_or_else(|| packages.len().to_string(), json_text);
     let mut results = vec![format!("Found {} of {total} packages on NixHub matching '{query}':\n", packages.len())];
     for pkg in packages {
         results.push(format!("* {}", str_of(pkg, "name")));
@@ -202,7 +200,7 @@ pub async fn search_nixhub(app: &App, query: &str, limit: i64) -> String {
         }
         results.push(String::new());
     }
-    crate::text::strip(&results.join("\n")).to_owned()
+    Ok(crate::text::strip(&results.join("\n")).to_owned())
 }
 
 /// Programs from the first system that lists any.
@@ -242,16 +240,13 @@ fn flake_reference(system: &Value) -> Option<String> {
 
 /// Get detailed package info, combining v1/pkg (rich metadata) with v2/resolve
 /// (flake reference and store paths; best effort).
-pub async fn info_nixhub(app: &App, name: &str) -> String {
-    let pkg_array = match fetch_pkg(app, name).await {
-        Ok(data) => data,
-        Err(failure) => return failure,
-    };
+pub async fn info_nixhub(app: &App, name: &str) -> ToolResult {
+    let pkg_array = fetch_pkg(app, name).await?;
     let Some(pkg) = pkg_array.as_array().and_then(|array| array.first()) else {
-        return error(format!("Package '{name}' not found"), "NOT_FOUND");
+        return Err(error(format!("Package '{name}' not found"), "NOT_FOUND"));
     };
 
-    let version = pkg.get("version").map_or_else(|| "latest".to_owned(), display);
+    let version = pkg.get("version").map_or_else(|| "latest".to_owned(), json_text);
     let resolve = fetch(app, "/v2/resolve", &[("name", name), ("version", &version)], 10).await;
     let resolve = resolve.ok().filter(|resp| resp.status() == 200).and_then(|resp| resp.json().ok());
     let mut flake_ref = None;
@@ -266,7 +261,7 @@ pub async fn info_nixhub(app: &App, name: &str) -> String {
         }
     }
 
-    let mut results = vec![format!("Package: {}", pkg.get("name").map_or_else(|| name.to_owned(), display))];
+    let mut results = vec![format!("Package: {}", pkg.get("name").map_or_else(|| name.to_owned(), json_text))];
     if !version.is_empty() {
         results.push(format!("Version: {version}"));
     }
@@ -301,19 +296,19 @@ pub async fn info_nixhub(app: &App, name: &str) -> String {
         results.extend([String::new(), "Store Paths:".to_owned()]);
         results.extend(store_paths.iter().map(|(sys_name, path)| format!("  {sys_name}: {path}")));
     }
-    results.join("\n")
+    Ok(results.join("\n"))
 }
 
 /// Format a v1/pkg release: `platforms` is a list of system names (or of dicts
 /// with a `system` key in the old format), `commit_hash` sits at release level,
 /// `last_updated` is an ISO string or an epoch timestamp.
 pub fn format_release(release: &Value) -> Vec<String> {
-    let version = release.get("version").map_or_else(|| "unknown".to_owned(), display);
+    let version = release.get("version").map_or_else(|| "unknown".to_owned(), json_text);
     let mut results = vec![format!("* {version}")];
 
     let updated = release.get("last_updated").filter(|value| truthy(value)).and_then(|value| match value {
         Value::Number(epoch) => DateTime::from_timestamp(epoch.as_f64()? as i64, 0).map(|dt| dt.naive_utc()),
-        other => parse_iso(&display(other)),
+        other => parse_iso(&json_text(other)),
     });
     if let Some(updated) = updated {
         results.push(format!("  Updated: {}", updated.format("%Y-%m-%d")));

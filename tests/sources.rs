@@ -43,10 +43,10 @@ async fn programs_search_keeps_only_exact_programs_and_skips_rescore() {
 async fn option_search_strips_rendered_html() {
     let fixture = with_es(|_| {
         es_hits(vec![json!({"option_name": "a.b", "option_type": "boolean",
-            "option_description": "<rendered-html><p>Hi <code>x</code></p></rendered-html>"})])
+            "option_description": "<rendered-html><p>Hi <code>&lt;name&gt;</code> &amp; welcome</p></rendered-html>"})])
     });
     let text = call(&fixture.app(), json!({"action": "search", "query": "a.b", "type": "options"})).await;
-    assert_eq!(text, "Found 1 options matching 'a.b':\n\n* a.b\n  Type: boolean\n  Hi x");
+    assert_eq!(text, "Found 1 options matching 'a.b':\n\n* a.b\n  Type: boolean\n  Hi <name> & welcome");
 }
 
 #[tokio::test]
@@ -179,7 +179,9 @@ fn catalogue(path: &str) -> Option<Reply> {
     if path.contains("/home-manager/print.html") {
         return Some(ok(r##"<main>
 <h2 id="opt-programs.git.enable"><a class="header" href="#a">programs.git.enable</a></h2>
-<p>Whether to enable Git.</p><p><em>Type:</em> boolean</p>
+<p>Whether to enable <em>Git</em>.</p><p><em>Type:</em> boolean</p>
+<p><em>Default:</em> <code>false</code></p><p><em>Example:</em> <code>true</code></p>
+<p><em>Declared by:</em></p><ul><li><a href="https://example.org/git.nix">git.nix</a></li></ul>
 <h2 id="opt-programs.bun.enableGitIntegration"><a class="header" href="#b">programs.bun.enableGitIntegration</a></h2>
 <p>Bun git integration.</p>
 <h2 id="opt-programs.difftastic.git.enable"><a class="header" href="#c">programs.difftastic.git.enable</a></h2>
@@ -211,8 +213,12 @@ async fn html_info_stats_and_browse() {
         args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         args
     };
-    let info = call(&app, hm(json!({"action": "info", "query": "programs.git.enable"}))).await;
-    assert_eq!(info, "Option: programs.git.enable\nType: boolean\nDescription: Whether to enable Git.");
+    let info = call(&app, hm(json!({"action": "info", "query": "PROGRAMS.GIT.ENABLE"}))).await;
+    assert_eq!(
+        info,
+        "Option: programs.git.enable\nType: boolean\nDescription: Whether to enable Git.\n\
+         Default: false\nExample: true\nDeclared in: https://example.org/git.nix"
+    );
     let missing = call(&app, hm(json!({"action": "info", "query": "programs.git"}))).await;
     assert_eq!(missing, "Error (NOT_FOUND): Option 'programs.git' not found. Similar: programs.git.enable");
     let stats = call(&app, hm(json!({"action": "stats"}))).await;
@@ -222,7 +228,7 @@ async fn html_info_stats_and_browse() {
     );
     let top = call(&app, hm(json!({"action": "browse"}))).await;
     assert_eq!(top, "Home Manager categories (1 total):\n\n* programs (3 options)");
-    let prefix = call(&app, hm(json!({"action": "options", "query": "programs.git"}))).await;
+    let prefix = call(&app, hm(json!({"action": "browse", "query": "programs.git"}))).await;
     assert!(prefix.starts_with("Home Manager options with prefix 'programs.git' (1 found):"), "{prefix}");
 }
 
@@ -278,8 +284,27 @@ async fn nixvim_walks_chunks_until_404_and_caches() {
     let stats = call(&app, json!({"action": "stats", "source": "nixvim"})).await;
     assert!(stats.contains("* Total options: 3\n* Categories: 2"), "{stats}");
     assert_eq!(fixture.count("0.json"), 1);
-    let browse = call(&app, json!({"action": "browse", "source": "nixvim", "query": "plugins"})).await;
-    assert!(browse.starts_with("Nixvim options with prefix 'plugins' (2 found):"), "{browse}");
+    let browse = call(&app, json!({"action": "browse", "source": "nixvim", "query": "PLUGINS.", "limit": 1})).await;
+    assert!(browse.contains("(2 found):") && browse.contains("... and 1 more options"), "{browse}");
+    assert!(browse.contains("* plugins.a.enable") && !browse.contains("* plugins.b.enable"), "{browse}");
+}
+
+#[tokio::test]
+async fn nixvim_ranks_before_limiting() {
+    let fixture = serve(|request| {
+        if request.path.ends_with("0.json") {
+            json_reply(json!([
+                {"name": "unrelated", "description": "Options for plugins.a.enable"},
+                {"name": "plugins.a.enable"}
+            ]))
+        } else {
+            status(404)
+        }
+    });
+    let text =
+        call(&fixture.app(), json!({"action": "search", "source": "nixvim", "query": "plugins.a.enable", "limit": 1}))
+            .await;
+    assert!(text.contains("* plugins.a.enable") && !text.contains("* unrelated"), "{text}");
 }
 
 #[tokio::test]
@@ -575,16 +600,20 @@ async fn nix_versions_lists_and_finds_versions() {
         let params: NixVersionsParams = serde_json::from_value(args).unwrap();
         nix_versions(&app, params)
     };
-    let text = versions(json!({"package": "hello", "limit": 1})).await;
+    let text = versions(json!({"package": "hello", "limit": 1})).await.unwrap();
     assert!(text.starts_with("Package: hello\nLicense: GPL\nHomepage: https://h\nPrograms: hello\nTotal versions: 2"));
     assert!(text.contains("Recent versions (1 of 2):\n\n* 2.12\n  Updated: 2026-01-02\n  Platforms: Linux"), "{text}");
-    let found = versions(json!({"package": "hello", "version": "2.11"})).await;
+    let found = versions(json!({"package": "hello", "version": "2.11"})).await.unwrap();
     assert_eq!(found, "Found hello version 2.11\n\n* 2.11");
-    let absent = versions(json!({"package": "hello", "version": "9"})).await;
-    assert_eq!(absent, "Version 9 not found for hello\nAvailable: 2.12, 2.11");
-    assert_eq!(versions(json!({"package": " "})).await, "Error (ERROR): Package name required");
-    assert_eq!(versions(json!({"package": "a b"})).await, "Error (ERROR): Invalid package name");
-    assert_eq!(versions(json!({"package": "a", "limit": 51})).await, "Error (ERROR): Limit must be 1-50");
+    let absent = versions(json!({"package": "hello", "version": "9"})).await.unwrap_err();
+    assert_eq!(absent.to_string(), "Error (NOT_FOUND): Version 9 not found for hello\nAvailable: 2.12, 2.11");
+    for (args, message) in [
+        (json!({"package": " "}), "Error (ERROR): Package name required"),
+        (json!({"package": "a b"}), "Error (ERROR): Invalid package name"),
+        (json!({"package": "a", "limit": 51}), "Error (ERROR): Limit must be 1-50"),
+    ] {
+        assert_eq!(versions(args).await.unwrap_err().to_string(), message);
+    }
 }
 
 #[tokio::test]
@@ -594,22 +623,16 @@ async fn routing_rejects_bad_arguments_with_guidance() {
     for (args, expected) in [
         (json!({"action": "search"}), "Query required for search"),
         (json!({"action": "info"}), "Name required for info"),
-        (json!({"action": "bogus"}), "Unknown action: 'bogus'"),
-        (json!({"action": "search", "query": "x", "source": "bogus"}), "Unknown source: 'bogus'"),
         (json!({"action": "search", "query": "x", "limit": 0}), "Limit must be 1-100"),
         (json!({"action": "search", "query": "x", "limit": 101}), "Limit must be 1-100"),
-        (json!({"action": "search", "query": "x", "type": "bogus"}), "type must be one of"),
-        (json!({"action": "browse", "source": "nixos"}), "action=browse is not for NixOS"),
-        (json!({"action": "options", "source": "nixos"}), "action=browse is not for NixOS"),
-        (json!({"action": "browse", "source": "wiki"}), "home-manager, darwin, nixvim, nvf, noogle"),
+        (json!({"action": "browse", "source": "nixos"}), "For NixOS options, use action=search"),
+        (json!({"action": "browse", "source": "wiki"}), "Action 'browse' is not available for source=wiki"),
         (json!({"action": "stats", "source": "wiki"}), "Stats not available for source=wiki."),
         (json!({"action": "info", "source": "flakes", "query": "x"}), "not supported for source=flakes"),
         (json!({"action": "cache", "channel": "stable", "query": "ripgrep"}), "does not support a channel"),
         (json!({"action": "cache", "channel": "unstable", "query": "ripgrep"}), "does not support a channel"),
         (json!({"action": "cache"}), "Package name required for cache action"),
         (json!({"action": "store", "type": "read", "query": "/nix/store/x", "limit": 2001}), "Limit must be 1-2000"),
-        (json!({"action": "store", "type": "bogus", "query": "x"}), "Type must be one of: ls, read for store"),
-        (json!({"action": "flake-inputs", "type": "bogus"}), "Type must be one of: list, ls, read"),
     ] {
         let text = call(&app, args.clone()).await;
         assert!(text.starts_with("Error (") && text.contains(expected), "{args}: {text}");

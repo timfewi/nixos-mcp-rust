@@ -129,7 +129,7 @@ pub fn serve(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Fix
 
 pub async fn call(app: &App, args: Value) -> String {
     let params: NixParams = serde_json::from_value(args).unwrap();
-    nix(app, params).await
+    nix(app, params).await.unwrap_or_else(|failure| failure.to_string())
 }
 
 /// Search backend with one unstable and two release channels.

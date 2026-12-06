@@ -52,8 +52,13 @@ the server elsewhere. Pinned package evaluation and flake archiving require the 
 CLI. File lookup requires `nix-locate` and a nix-index database. Use
 `NIX_INDEX_DATABASE` to select its directory.
 
-For all sources and supported actions, see the [tool reference](src/nix_tool.md)
-and the argument schemas for [nix](src/nix_schema.json) and [nix_versions](src/nix_versions_schema.json).
+See the [tool reference](src/nix_tool.md) for examples. The MCP `tools/list`
+response includes the accepted `action`, `source` and `type` values.
+
+If you have older calls saved, replace `action=options` with `action=browse`.
+For `action=flake-inputs`, put the directory in `flake_dir` and use `type=list`
+or omit `type`. For file reads, omit `limit` for up to 500 lines; an explicit
+`limit=20` now means 20 lines.
 
 ## Development
 

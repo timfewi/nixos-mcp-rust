@@ -43,9 +43,11 @@ use the separate `nix_versions` tool — it returns commit hashes, attribute pat
 
 Notes:
 
-- To search NixOS _options_, use action=search with type=options. Do NOT use action=browse
-  for source=nixos — browse is for walking a pre-indexed option tree and only works with
-  home-manager, darwin, nixvim, nvf, microvm, flake-parts, or noogle.
+- To search NixOS _options_, use action=search with type=options. Use action=browse for
+  walking a pre-indexed option tree or Noogle's function hierarchy, not for NixOS options.
+- For flake-inputs, use flake_dir to select a project. Omit type to list archived inputs.
+- For store and flake-inputs reads, omit limit to read up to 500 lines. An explicit limit
+  is used as given (up to 2000). Directory listings default to 20 entries.
 - For source=nvf, canonical option paths are `vim.*`. The shorthand `programs.nvf.vim.*` and
   NixOS/Home Manager module path `programs.nvf.settings.vim.*` are normalized automatically.
 - For source=nix-dev, action=info returns the page markdown. The query may be a bare

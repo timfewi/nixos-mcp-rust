@@ -1,7 +1,8 @@
 //! Process-local caches. There is no persistent cache or database, and nothing
 //! here is per-client: every entry is a catalogue any request may reuse.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,194 +12,231 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::config::{
-    DARWIN_URL, FALLBACK_CHANNELS, FLAKE_INDEX, HOME_MANAGER_URL, NIXDEV_SEARCH_INDEX, NIXOS_API,
-    NIXVIM_OPTIONS_CHUNKS_BASE, NOOGLE_API, NVF_OPTIONS_URL,
+    DARWIN_URL, FALLBACK_STABLE_ALIAS, FALLBACK_UNSTABLE_ALIAS, FLAKE_INDEX, GITHUB_API, HOME_MANAGER_URL,
+    NIXDEV_SEARCH_INDEX, NIXOS_API, NIXVIM_OPTIONS_CHUNKS_BASE, NOOGLE_API, NVF_OPTIONS_URL,
 };
-use crate::html::{self, HtmlOption, get_text, selector, strip_html};
+use crate::html::{self, get_text, selector, strip_html};
 use crate::http::{FetchError, Http};
-use crate::text::{collapse, commas, display, str_of, strings, strip, truthy};
+use crate::sources::options::OptionDoc;
+use crate::text::{collapse, json_text, str_of, strings, strip, truthy};
 
 pub type Channels = IndexMap<String, String>;
 
-/// After a failed alias probe, serve the fallback for this long before spending
-/// another round of requests: fallback results are deliberately not memoized.
 const DISCOVERY_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const CHANNEL_TTL: Duration = Duration::from_secs(300);
-const COUNT_CONCURRENCY: usize = 8;
+const PROBE_CONCURRENCY: usize = 8;
 
-fn fallback_channels() -> Channels {
-    FALLBACK_CHANNELS.iter().map(|(name, index)| ((*name).to_owned(), (*index).to_owned())).collect()
+type Release = (u64, u64);
+
+fn release_key(version: &str) -> Option<Release> {
+    let (major, minor) = version.split_once('.')?;
+    Some((parse_digits(major)?, parse_digits(minor)?))
+}
+
+fn parse_digits(number: &str) -> Option<u64> {
+    if number.bytes().all(|b| b.is_ascii_digit()) { number.parse().ok() } else { None }
 }
 
 /// Split `latest-<gen>-nixos-<channel>` into generation and channel.
 fn parse_channel_alias(alias: &str) -> Option<(u64, &str)> {
     let (generation, channel) = alias.strip_prefix("latest-")?.split_once("-nixos-")?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let is_release = channel.split_once('.').is_some_and(|(major, minor)| digits(major) && digits(minor));
-    (digits(generation) && (channel == "unstable" || is_release)).then(|| Some((generation.parse().ok()?, channel)))?
+    if channel != "unstable" {
+        release_key(channel)?;
+    }
+    Some((parse_digits(generation)?, channel))
 }
 
 fn parse_flake_alias(alias: &str) -> Option<u64> {
-    alias.strip_prefix("latest-")?.strip_suffix("-group-manual")?.parse().ok()
+    parse_digits(alias.strip_prefix("latest-")?.strip_suffix("-group-manual")?)
 }
 
-fn release_key(version: &str) -> Vec<u64> {
-    version.split('.').filter_map(|part| part.parse().ok()).collect()
+fn fallback_release() -> &'static str {
+    parse_channel_alias(FALLBACK_STABLE_ALIAS).map_or("", |(_, version)| version)
 }
 
-/// Alias targets preserve index provenance while count probes detect empty indices.
+fn fallback_channels() -> Channels {
+    [
+        ("unstable", FALLBACK_UNSTABLE_ALIAS),
+        (fallback_release(), FALLBACK_STABLE_ALIAS),
+        ("stable", FALLBACK_STABLE_ALIAS),
+        ("beta", FALLBACK_STABLE_ALIAS),
+    ]
+    .into_iter()
+    .map(|(channel, alias)| (channel.to_owned(), alias.to_owned()))
+    .collect()
+}
+
+async fn list_aliases(http: &Http) -> Channels {
+    let request = http.get(&format!("{NIXOS_API}/_cat/aliases?format=json&h=alias,index"));
+    let request = request.basic_auth(crate::config::NIXOS_AUTH.0, Some(crate::config::NIXOS_AUTH.1));
+    let entries = match http.send(request, 10).await {
+        Ok(resp) if resp.status() == 200 => resp.json().unwrap_or(Value::Null),
+        _ => return Channels::new(),
+    };
+    let mut aliases = Channels::new();
+    for entry in entries.as_array().into_iter().flatten() {
+        let alias = str_of(entry, "alias");
+        if parse_channel_alias(alias).is_none() && parse_flake_alias(alias).is_none() {
+            continue;
+        }
+        let target = str_of(entry, "index");
+        aliases
+            .entry(alias.to_owned())
+            .and_modify(|known| {
+                if known != target {
+                    known.clear();
+                }
+            })
+            .or_insert_with(|| target.to_owned());
+    }
+    aliases
+}
+
+async fn document_count(http: &Http, alias: &str) -> Option<i64> {
+    let request = http.post_es(&format!("{NIXOS_API}/{alias}/_count"), &json!({"query": {"match_all": {}}}));
+    let data = http.send(request, 10).await.ok()?.ok().ok()?.json().ok()?;
+    data.get("count")?.as_i64().filter(|count| *count >= 0)
+}
+
+/// A failed count leaves the newest alias usable with an unknown count. Skip
+/// only aliases known to be empty while Hydra is still filling them.
+async fn pick_index(http: &Http, mut candidates: Vec<(u64, String)>) -> Option<(String, Option<i64>)> {
+    candidates.sort_unstable_by_key(|(generation, _)| Reverse(*generation));
+    for (_, alias) in candidates {
+        let count = document_count(http, &alias).await;
+        if count != Some(0) {
+            return Some((alias, count));
+        }
+    }
+    None
+}
+
+/// Branch-off creates `<version>-beta`; only an exact final release tag
+/// promotes a newer numbered index to `stable`.
+async fn final_release_tag(http: &Http, version: &str) -> bool {
+    let tag = format!("refs/tags/{version}");
+    let request = http.get(&format!("{GITHUB_API}/repos/NixOS/nixpkgs/git/ref/tags/{version}"));
+    http.send(request, 4)
+        .await
+        .is_ok_and(|response| response.status() == 200 && response.json().is_ok_and(|data| str_of(&data, "ref") == tag))
+}
+
+async fn confirmed_release(http: &Http, channels: &Channels, known: Release) -> Release {
+    let candidates: Vec<_> = channels
+        .keys()
+        .filter_map(|version| {
+            let key = release_key(version)?;
+            (key > known).then(|| (version.clone(), key))
+        })
+        .collect();
+    let mut probes = stream::iter(candidates)
+        .map(|(version, key)| async move { final_release_tag(http, &version).await.then_some(key) })
+        .buffered(PROBE_CONCURRENCY);
+    while let Some(confirmed) = probes.next().await {
+        if let Some(key) = confirmed {
+            return key;
+        }
+    }
+    known
+}
+
+pub(crate) struct ChannelListing {
+    pub(crate) resolved: Channels,
+    pub(crate) counts: HashMap<String, i64>,
+    pub(crate) using_fallback: bool,
+    aliases: Arc<Channels>,
+    stable_release: Release,
+}
+
+impl ChannelListing {
+    async fn build(http: &Http, aliases: Arc<Channels>, known_stable: Release) -> Self {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for alias in aliases.keys() {
+            if let Some((generation, name)) = parse_channel_alias(alias) {
+                groups.entry(name.to_owned()).or_default().push((generation, alias.clone()));
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_unstable_by_key(|(name, _)| (Reverse(name == "unstable"), Reverse(release_key(name))));
+        let mut probes = stream::iter(groups)
+            .map(|(name, candidates)| async move { (name, pick_index(http, candidates).await) })
+            .buffered(PROBE_CONCURRENCY);
+        let mut resolved = Channels::new();
+        let mut counts = HashMap::new();
+        while let Some((name, picked)) = probes.next().await {
+            if let Some((alias, count)) = picked {
+                if let Some(count) = count {
+                    counts.insert(alias.clone(), count);
+                }
+                resolved.insert(name, alias);
+            }
+        }
+        drop(probes);
+
+        let stable_release = confirmed_release(http, &resolved, known_stable).await;
+        let mut releases = resolved.iter().filter_map(|(name, alias)| Some((release_key(name)?, alias)));
+        let beta = releases.clone().next().map(|(_, alias)| alias.clone());
+        let stable = releases.find(|(release, _)| *release <= stable_release).map(|(_, alias)| alias.clone());
+        if let Some(stable) = stable {
+            resolved.insert("stable".to_owned(), stable);
+        }
+        if let Some(beta) = beta {
+            resolved.insert("beta".to_owned(), beta);
+        }
+        let using_fallback = resolved.is_empty();
+        if using_fallback {
+            resolved = fallback_channels();
+        }
+        Self { resolved, counts, using_fallback, aliases, stable_release }
+    }
+
+    pub(crate) fn indexed_target(&self, alias: &str) -> Option<&str> {
+        indexed_target(&self.aliases, alias)
+    }
+}
+
+fn indexed_target<'a>(aliases: &'a Channels, alias: &str) -> Option<&'a str> {
+    aliases.get(alias).map(String::as_str).filter(|target| !target.is_empty())
+}
+
+struct DiscoveredAliases {
+    aliases: Arc<Channels>,
+    at: Instant,
+}
+
+/// Independent initialization keeps a flake lookup from waiting for channel
+/// counts. Dropping the querying future also drops its upstream requests.
+#[derive(Default)]
+struct ChannelSnapshot {
+    discovery: OnceCell<DiscoveredAliases>,
+    listing: OnceCell<Arc<ChannelListing>>,
+}
+
+impl ChannelSnapshot {
+    async fn aliases(&self, http: &Http) -> &Arc<Channels> {
+        let result = self
+            .discovery
+            .get_or_init(|| async {
+                let aliases = Arc::new(list_aliases(http).await);
+                DiscoveredAliases { aliases, at: Instant::now() }
+            })
+            .await;
+        &result.aliases
+    }
+
+    fn expired(&self) -> bool {
+        self.discovery.get().is_some_and(|discovered| {
+            let ttl = if discovered.aliases.is_empty() { DISCOVERY_RETRY_COOLDOWN } else { CHANNEL_TTL };
+            discovered.at.elapsed() >= ttl
+        })
+    }
+}
+
 #[derive(Default)]
 struct ChannelState {
-    aliases: Channels,
-    discovered_at: Option<Instant>,
-    /// Aliases whose `_count` came back 200 with zero documents. Hydra publishes
-    /// the alias before the index fills, so these must not win resolution. An
-    /// alias whose probe merely failed stays a candidate.
-    empty_aliases: HashSet<String>,
-    available: Option<Channels>,
-    resolved: Option<Channels>,
-    using_fallback: bool,
-    failed_at: Option<Instant>,
+    snapshot: Arc<ChannelSnapshot>,
+    latest_stable: Option<Release>,
     refreshed_after_404: HashMap<String, Instant>,
-}
-
-impl ChannelState {
-    fn clear_snapshot(&mut self) {
-        self.aliases.clear();
-        self.discovered_at = None;
-        self.empty_aliases.clear();
-        self.available = None;
-        self.resolved = None;
-    }
-
-    fn expire(&mut self) {
-        if self.discovered_at.is_some_and(|at| at.elapsed() >= CHANNEL_TTL) {
-            self.clear_snapshot();
-        }
-    }
-
-    async fn list_aliases(http: &Http) -> Channels {
-        let request = http.get(&format!("{NIXOS_API}/_cat/aliases?format=json&h=alias,index"));
-        let request = request.basic_auth(crate::config::NIXOS_AUTH.0, Some(crate::config::NIXOS_AUTH.1));
-        let entries = match http.send(request, 10).await {
-            Ok(resp) if resp.status() == 200 => resp.json().unwrap_or(Value::Null),
-            _ => return Channels::new(),
-        };
-        let mut aliases = Channels::new();
-        for entry in entries.as_array().into_iter().flatten() {
-            let alias = str_of(entry, "alias");
-            if parse_channel_alias(alias).is_none() && parse_flake_alias(alias).is_none() {
-                continue;
-            }
-            let target = str_of(entry, "index");
-            aliases
-                .entry(alias.to_owned())
-                .and_modify(|known| {
-                    if known != target {
-                        known.clear();
-                    }
-                })
-                .or_insert_with(|| target.to_owned());
-        }
-        aliases
-    }
-
-    async fn discover(&mut self, http: &Http) {
-        if self.discovered_at.is_some() || self.failed_at.is_some_and(|at| at.elapsed() < DISCOVERY_RETRY_COOLDOWN) {
-            return;
-        }
-        self.aliases = Self::list_aliases(http).await;
-        if self.aliases.is_empty() {
-            self.failed_at = Some(Instant::now());
-        } else {
-            self.discovered_at = Some(Instant::now());
-            self.failed_at = None;
-        }
-    }
-
-    /// Map each live alias to its document count, caching only a complete
-    /// listing so a partial failure can recover before the next discovery.
-    async fn available(&mut self, http: &Http) -> Channels {
-        if let Some(counted) = &self.available {
-            return counted.clone();
-        }
-        self.discover(http).await;
-        let aliases: Vec<_> = self.aliases.keys().filter(|name| parse_channel_alias(name).is_some()).cloned().collect();
-        let mut complete = !aliases.is_empty();
-        let mut counted = Channels::new();
-        let mut empty = HashSet::new();
-        let mut probes = stream::iter(aliases)
-            .map(|alias| async move {
-                let request =
-                    http.post_es(&format!("{NIXOS_API}/{alias}/_count"), &json!({"query": {"match_all": {}}}));
-                let count = http
-                    .send(request, 10)
-                    .await
-                    .and_then(|resp| resp.ok()?.json())
-                    .ok()
-                    .and_then(|data| data.get("count")?.as_i64());
-                (alias, count)
-            })
-            .buffered(COUNT_CONCURRENCY);
-        while let Some((alias, count)) = probes.next().await {
-            match count {
-                Some(count) if count > 0 => {
-                    counted.insert(alias, format!("{} documents", commas(count)));
-                }
-                Some(0) => {
-                    empty.insert(alias);
-                }
-                _ => complete = false,
-            }
-        }
-        self.empty_aliases = empty;
-        if complete {
-            self.available = Some(counted.clone());
-        }
-        counted
-    }
-
-    /// Returns `(mapping, used_fallback, cacheable)`.
-    async fn resolve(&mut self, http: &Http) -> (Channels, bool, bool) {
-        self.discover(http).await;
-        if self.aliases.is_empty() {
-            return (fallback_channels(), true, false);
-        }
-        // Count probes let confirmed-empty aliases be skipped; `available` is
-        // only populated from a complete probe, so it doubles as "the winning
-        // alias cannot be an undetected empty rollover index".
-        self.available(http).await;
-        let cacheable = self.available.is_some();
-
-        let mut by_channel: HashMap<String, (u64, String)> = HashMap::new();
-        for alias in self.aliases.keys().filter(|alias| !self.empty_aliases.contains(*alias)) {
-            if let Some((generation, channel)) = parse_channel_alias(alias) {
-                let best = by_channel.entry(channel.to_owned()).or_insert((generation, alias.clone()));
-                if (generation, alias) > (best.0, &best.1) {
-                    *best = (generation, alias.clone());
-                }
-            }
-        }
-
-        let mut resolved = Channels::new();
-        if let Some((_, alias)) = by_channel.get("unstable") {
-            resolved.insert("unstable".to_owned(), alias.clone());
-        }
-        let mut releases: Vec<&String> = by_channel.keys().filter(|name| *name != "unstable").collect();
-        releases.sort_by_key(|name| std::cmp::Reverse(release_key(name)));
-        for version in &releases {
-            resolved.insert((*version).clone(), by_channel[*version].1.clone());
-        }
-        if let Some(newest) = releases.first() {
-            let alias = by_channel[*newest].1.clone();
-            resolved.insert("stable".to_owned(), alias.clone());
-            resolved.insert("beta".to_owned(), alias);
-        }
-        if resolved.is_empty() {
-            return (fallback_channels(), true, false);
-        }
-        (resolved, false, cacheable)
-    }
 }
 
 #[derive(Default)]
@@ -207,55 +245,63 @@ pub struct ChannelCache {
 }
 
 impl ChannelCache {
+    async fn snapshot(&self) -> (Arc<ChannelSnapshot>, Release) {
+        let mut state = self.state.lock().await;
+        if state.snapshot.expired() {
+            state.snapshot = Arc::default();
+        }
+        let stable = state.latest_stable.or_else(|| release_key(fallback_release())).unwrap_or_default();
+        (state.snapshot.clone(), stable)
+    }
+
+    pub(crate) async fn listing(&self, http: &Http) -> Arc<ChannelListing> {
+        let (snapshot, stable) = self.snapshot().await;
+        let listing = snapshot
+            .listing
+            .get_or_init(|| async {
+                let aliases = snapshot.aliases(http).await;
+                Arc::new(ChannelListing::build(http, aliases.clone(), stable).await)
+            })
+            .await;
+        if listing.stable_release > stable {
+            let mut state = self.state.lock().await;
+            state.latest_stable = state.latest_stable.max(Some(listing.stable_release));
+        }
+        listing.clone()
+    }
+
     pub async fn resolved(&self, http: &Http) -> Channels {
-        let mut state = self.state.lock().await;
-        state.expire();
-        if let Some(resolved) = &state.resolved {
-            return resolved.clone();
-        }
-        let (resolved, used_fallback, cacheable) = state.resolve(http).await;
-        state.using_fallback = used_fallback;
-        // Never memoize a fallback: its generations go stale and a retired alias
-        // 404s on every query.
-        if !used_fallback && cacheable {
-            state.resolved = Some(resolved.clone());
-        }
-        resolved
-    }
-
-    pub async fn available(&self, http: &Http) -> Channels {
-        let mut state = self.state.lock().await;
-        state.expire();
-        state.available(http).await
-    }
-
-    pub async fn using_fallback(&self) -> bool {
-        self.state.lock().await.using_fallback
+        self.listing(http).await.resolved.clone()
     }
 
     pub(crate) async fn indexed_target(&self, alias: &str) -> Option<String> {
-        self.state.lock().await.aliases.get(alias).filter(|target| !target.is_empty()).cloned()
+        let state = self.state.lock().await;
+        let discovered = state.snapshot.discovery.get()?;
+        indexed_target(&discovered.aliases, alias).map(str::to_owned)
     }
 
     pub(crate) async fn refresh_after_404(&self, alias: &str) {
         let mut state = self.state.lock().await;
         state.refreshed_after_404.retain(|_, at| at.elapsed() < DISCOVERY_RETRY_COOLDOWN);
-        if (state.discovered_at.is_some() && !state.aliases.contains_key(alias))
-            || state.refreshed_after_404.contains_key(alias)
+        if state.refreshed_after_404.contains_key(alias)
+            || state
+                .snapshot
+                .discovery
+                .get()
+                .is_some_and(|discovered| !discovered.aliases.is_empty() && !discovered.aliases.contains_key(alias))
         {
             return;
         }
         state.refreshed_after_404.insert(alias.to_owned(), Instant::now());
-        state.clear_snapshot();
+        state.snapshot = Arc::default();
     }
 
     /// Live `latest-<gen>-group-manual` alias, or the `FLAKE_INDEX` fallback.
     pub async fn flake_index(&self, http: &Http) -> String {
-        let mut state = self.state.lock().await;
-        state.expire();
-        state.discover(http).await;
-        state
-            .aliases
+        let (snapshot, _) = self.snapshot().await;
+        snapshot
+            .aliases(http)
+            .await
             .keys()
             .filter_map(|alias| Some((parse_flake_alias(alias)?, alias)))
             .max()
@@ -263,40 +309,16 @@ impl ChannelCache {
     }
 }
 
-/// Rendered Nixvim option. HTML fields are flattened once at load, so searches
-/// scan plain strings instead of re-parsing ~17k fragments per call.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NixvimOption {
-    pub name: String,
-    pub r#type: String,
-    pub description: String,
-    pub default: String,
-    pub example: String,
-    pub declaration: String,
-}
-
-impl NixvimOption {
-    fn from_json(option: &Value) -> Self {
-        Self {
-            name: str_of(option, "name").to_owned(),
-            r#type: str_of(option, "type").to_owned(),
-            description: strip_html(str_of(option, "description")),
-            default: strip_html(str_of(option, "default")),
-            example: strip_html(str_of(option, "example")),
-            declaration: strings(option.get("declarations")).into_iter().next().unwrap_or_default(),
-        }
+fn nixvim_option(option: &Value) -> OptionDoc {
+    OptionDoc {
+        name: str_of(option, "name").to_owned(),
+        r#type: str_of(option, "type").to_owned(),
+        description: strip_html(str_of(option, "description")),
+        default: strip_html(str_of(option, "default")),
+        example: strip_html(str_of(option, "example")),
+        declarations: strings(option.get("declarations")),
+        ..OptionDoc::default()
     }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NvfOption {
-    pub name: String,
-    pub r#type: String,
-    pub description: String,
-    pub default: String,
-    pub example: String,
-    pub declarations: Vec<String>,
-    pub url: String,
 }
 
 /// Extract a field as readable plain text, preserving code blocks.
@@ -319,7 +341,7 @@ fn nvf_field(option: scraper::ElementRef<'_>, css: &str, label: &str) -> String 
 }
 
 /// Parse normalized NVF option records from `options.html`.
-pub fn parse_nvf_options(html: &str) -> Vec<NvfOption> {
+pub fn parse_nvf_options(html: &str) -> Vec<OptionDoc> {
     let doc = scraper::Html::parse_document(html);
     let base = reqwest::Url::parse(NVF_OPTIONS_URL).ok();
     let join = |href: &str| {
@@ -343,7 +365,7 @@ pub fn parse_nvf_options(html: &str) -> Vec<NvfOption> {
                 None => NVF_OPTIONS_URL.to_owned(),
             },
         };
-        options.push(NvfOption {
+        options.push(OptionDoc {
             name,
             r#type: nvf_field(option, ".option-type", "Type:"),
             description: nvf_field(option, ".option-description", ""),
@@ -355,6 +377,7 @@ pub fn parse_nvf_options(html: &str) -> Vec<NvfOption> {
                 .map(join)
                 .collect(),
             url,
+            ..OptionDoc::default()
         });
     }
     options
@@ -417,8 +440,8 @@ pub struct NoogleDoc {
 
 fn dotted(parts: &Value) -> String {
     match parts {
-        Value::Array(items) => items.iter().map(display).collect::<Vec<_>>().join("."),
-        other => display(other),
+        Value::Array(items) => items.iter().map(json_text).collect::<Vec<_>>().join("."),
+        other => json_text(other),
     }
 }
 
@@ -429,7 +452,7 @@ impl NoogleDoc {
 
         let path = match meta.get("path").filter(|path| truthy(path)) {
             Some(path) => dotted(path),
-            None => meta.get("title").filter(|title| truthy(title)).map(display).unwrap_or_default(),
+            None => meta.get("title").filter(|title| truthy(title)).map(json_text).unwrap_or_default(),
         };
         // `meta.signature` is the live field; `content.signature`/`content.type`
         // are kept for documents shaped differently.
@@ -437,19 +460,19 @@ impl NoogleDoc {
             .into_iter()
             .flatten()
             .find(|value| truthy(value))
-            .map(|value| collapse(&display(value)))
+            .map(|value| collapse(&json_text(value)))
             .unwrap_or_default();
         let aliases = meta.get("aliases").and_then(Value::as_array).into_iter().flatten().map(dotted).collect();
         let description = [content.get("content"), content.get("lambda").and_then(|lambda| lambda.get("content"))]
             .into_iter()
             .flatten()
             .find(|value| truthy(value))
-            .map(|value| strip_html(&display(value)))
+            .map(|value| strip_html(&json_text(value)))
             .unwrap_or_default();
         let primop = meta
             .get("primop_meta")
             .and_then(|primop| Some((primop.get("arity").filter(|arity| !arity.is_null())?, primop)))
-            .map(|(arity, primop)| (display(arity), strings(primop.get("args"))));
+            .map(|(arity, primop)| (json_text(arity), strings(primop.get("args"))));
         let position = meta.get("position").unwrap_or(&Value::Null);
         Self {
             path,
@@ -459,7 +482,7 @@ impl NoogleDoc {
             example: strip_html(str_of(content, "example")),
             primop,
             position_file: str_of(position, "file").to_owned(),
-            position_line: position.get("line").filter(|line| truthy(line)).map(display),
+            position_line: position.get("line").filter(|line| truthy(line)).map(json_text),
         }
     }
 }
@@ -477,13 +500,14 @@ type Shared<T> = OnceCell<Arc<T>>;
 #[derive(Default)]
 pub struct Caches {
     pub(crate) nur: crate::sources::nur::NurCache,
+    pub(crate) flake_archives: crate::sources::flake_inputs::FlakeArchiveCache,
     pub channels: ChannelCache,
     pub(crate) module_options: crate::sources::module_options::ModuleOptionsCache,
     pub branch_revs: Mutex<HashMap<String, (String, Instant)>>,
-    home_manager: Shared<Vec<HtmlOption>>,
-    darwin: Shared<Vec<HtmlOption>>,
-    nixvim: Shared<Vec<NixvimOption>>,
-    nvf: Shared<Vec<NvfOption>>,
+    home_manager: Shared<Vec<OptionDoc>>,
+    darwin: Shared<Vec<OptionDoc>>,
+    nixvim: Shared<Vec<OptionDoc>>,
+    nvf: Shared<Vec<OptionDoc>>,
     nixdev: Shared<NixDevIndex>,
     noogle: Shared<Vec<NoogleDoc>>,
 }
@@ -518,7 +542,7 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
 impl Caches {
     /// Fetch, parse, and cache a full HTML option catalogue. Parsed once per
     /// process, off the async workers: Home Manager's document is ~4 MB.
-    pub async fn html_options(&self, http: &Http, source: HtmlSource) -> Result<Arc<Vec<HtmlOption>>, String> {
+    pub async fn html_options(&self, http: &Http, source: HtmlSource) -> Result<Arc<Vec<OptionDoc>>, String> {
         let cell = match source {
             HtmlSource::HomeManager => &self.home_manager,
             HtmlSource::Darwin => &self.darwin,
@@ -541,7 +565,7 @@ impl Caches {
     /// Walk NuschtOS chunks until a 404. A 404 on the *first* chunk almost
     /// always means a layout change, and a non-list mid-sequence fails loud so a
     /// partial option set is never cached.
-    pub async fn nixvim_options(&self, http: &Http) -> Result<Arc<Vec<NixvimOption>>, String> {
+    pub async fn nixvim_options(&self, http: &Http) -> Result<Arc<Vec<OptionDoc>>, String> {
         self.nixvim
             .get_or_try_init(|| async {
                 let fetch = |err: FetchError| describe(&err, "Nixvim options", "Nixvim options");
@@ -566,15 +590,14 @@ impl Caches {
                     }
                 }
                 let options =
-                    off_thread(move || chunks.iter().flatten().map(NixvimOption::from_json).collect::<Vec<_>>())
-                        .await?;
+                    off_thread(move || chunks.iter().flatten().map(nixvim_option).collect::<Vec<_>>()).await?;
                 Ok(Arc::new(options))
             })
             .await
             .cloned()
     }
 
-    pub async fn nvf_options(&self, http: &Http) -> Result<Arc<Vec<NvfOption>>, String> {
+    pub async fn nvf_options(&self, http: &Http) -> Result<Arc<Vec<OptionDoc>>, String> {
         self.nvf
             .get_or_try_init(|| async {
                 let fetch = |err: FetchError| describe(&err, "NVF options", "NVF options");
@@ -626,20 +649,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn healthy_channel_snapshots_expire() {
-        let mut state = ChannelState {
-            aliases: [("latest-50-nixos-unstable".to_owned(), "index".to_owned())].into_iter().collect(),
-            discovered_at: Some(Instant::now()),
-            resolved: Some(fallback_channels()),
-            ..ChannelState::default()
+    fn channel_snapshots_expire_and_discovery_failures_retry_sooner() {
+        let at = Instant::now() - DISCOVERY_RETRY_COOLDOWN;
+        let aliases: Channels = [(FALLBACK_UNSTABLE_ALIAS.to_owned(), "index".to_owned())].into_iter().collect();
+        let fresh = ChannelSnapshot {
+            discovery: OnceCell::new_with(Some(DiscoveredAliases { aliases: Arc::new(aliases.clone()), at })),
+            ..ChannelSnapshot::default()
         };
-        state.expire();
-        assert_eq!(state.aliases.len(), 1, "a fresh snapshot stays");
-        state.discovered_at = Instant::now().checked_sub(CHANNEL_TTL);
-        state.expire();
-        assert!(state.aliases.is_empty());
-        assert!(state.discovered_at.is_none());
-        assert!(state.resolved.is_none());
+        let expired = ChannelSnapshot {
+            discovery: OnceCell::new_with(Some(DiscoveredAliases {
+                aliases: Arc::new(aliases),
+                at: Instant::now() - CHANNEL_TTL,
+            })),
+            ..ChannelSnapshot::default()
+        };
+        let failed = ChannelSnapshot {
+            discovery: OnceCell::new_with(Some(DiscoveredAliases { aliases: Arc::default(), at })),
+            ..ChannelSnapshot::default()
+        };
+        assert!(!fresh.expired());
+        assert!(expired.expired());
+        assert!(failed.expired());
     }
 
     #[test]
