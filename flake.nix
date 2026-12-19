@@ -1,7 +1,7 @@
 {
   description = "Rust MCP server for Nix packages, options and flakes";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
 
   outputs =
     { self, nixpkgs }:

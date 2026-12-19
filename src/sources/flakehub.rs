@@ -92,8 +92,14 @@ pub async fn info_flakehub(app: &App, name: &str) -> ToolResult {
         push("Commits", &count.as_i64().map_or_else(|| json_text(count), commas));
     }
     push("Visibility", str_of(&version, "visibility"));
-    if let Some(published) = parse_iso(str_of(&version, "published_at")) {
-        push("Published", &published.format("%Y-%m-%d %H:%M UTC").to_string());
+    let published = str_of(&version, "published_at");
+    if let Some(published) = published
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(|ts| jiff::tz::TimeZone::UTC.to_datetime(ts))
+        .or_else(|| parse_iso(published))
+    {
+        push("Published", &published.strftime("%Y-%m-%d %H:%M UTC").to_string());
     }
     if version.get("mirrored").is_some_and(truthy) {
         push("Source", "Mirrored from GitHub");

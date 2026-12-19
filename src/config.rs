@@ -6,7 +6,7 @@ pub const USER_AGENT: &str = concat!("mcp-nixos/", env!("CARGO_PKG_VERSION"));
 pub const NIXOS_API: &str = "https://search.nixos.org/backend";
 pub const NIXOS_AUTH: (&str, &str) = ("aWVSALXpZv", "X8gPHnzL52wFEekuxsfQ9cSh");
 
-/// Last-resort aliases, verified against search.nixos.org on 2026-12-06.
+/// Last-resort aliases, verified against search.nixos.org on 2026-12-19.
 /// Hydra retires old generations, so discovery retries after an outage.
 pub const FALLBACK_UNSTABLE_ALIAS: &str = "latest-53-nixos-unstable";
 pub const FALLBACK_STABLE_ALIAS: &str = "latest-53-nixos-26.11";

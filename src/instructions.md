@@ -1,6 +1,6 @@
 Use this server for any question about nixpkgs packages, NixOS / home-manager / nix-darwin / nixvim / NVF options, flakes, FlakeHub, channels, the binary cache, store paths, or the NixOS wiki and nix.dev docs. It queries live APIs (search.nixos.org, NixHub, FlakeHub, cache.nixos.org) and is faster and more current than `nix search`, scraping search.nixos.org by hand, or running `gh api` against NixOS/nixpkgs.
 
-Trigger on any mention of a Nix package name, attribute path, NixOS / home-manager / darwin option, channel name (unstable, 25.05, ...), flake input, or `/nix/store/` path. Use even when you think you know the answer — your training data lags nixpkgs by months.
+Trigger on any mention of a Nix package name, attribute path, NixOS / home-manager / darwin option, channel name (unstable, stable, beta, 26.11, ...), flake input, or `/nix/store/` path. Use even when you think you know the answer — your training data lags nixpkgs by months.
 
 Two tools are exposed:
 
