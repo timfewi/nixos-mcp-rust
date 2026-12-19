@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::DateTime;
 use futures::future::join_all;
+use jiff::{Timestamp, tz::TimeZone};
 use reqwest::header::ACCEPT;
 use serde_json::Value;
 
@@ -196,7 +196,7 @@ pub async fn search_nixhub(app: &App, query: &str, limit: i64) -> ToolResult {
             results.push(format!("  {}", ellipsize(summary, 200)));
         }
         if let Some(updated) = parse_iso(str_of(pkg, "last_updated")) {
-            results.push(format!("  Updated: {}", updated.format("%Y-%m-%d")));
+            results.push(format!("  Updated: {}", updated.date()));
         }
         results.push(String::new());
     }
@@ -307,11 +307,13 @@ pub fn format_release(release: &Value) -> Vec<String> {
     let mut results = vec![format!("* {version}")];
 
     let updated = release.get("last_updated").filter(|value| truthy(value)).and_then(|value| match value {
-        Value::Number(epoch) => DateTime::from_timestamp(epoch.as_f64()? as i64, 0).map(|dt| dt.naive_utc()),
+        Value::Number(epoch) => {
+            Timestamp::from_second(epoch.as_f64()? as i64).ok().map(|dt| TimeZone::UTC.to_datetime(dt))
+        }
         other => parse_iso(&json_text(other)),
     });
     if let Some(updated) = updated {
-        results.push(format!("  Updated: {}", updated.format("%Y-%m-%d")));
+        results.push(format!("  Updated: {}", updated.date()));
     }
 
     let platforms = release.get("platforms").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);

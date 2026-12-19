@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
@@ -54,12 +54,11 @@ fn describe_database(directory: &Path) -> String {
         return format!("Database snapshot: {} (Nix store; revision unknown)", canonical.display());
     }
     let modified = fs::metadata(&canonical).and_then(|meta| meta.modified());
-    match modified {
-        Ok(time) => {
-            let timestamp = DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Secs, true);
-            format!("Database file: {} (modified {timestamp}; revision unknown)", canonical.display())
+    match modified.ok().and_then(|time| Timestamp::try_from(time).ok()) {
+        Some(timestamp) => {
+            format!("Database file: {} (modified {timestamp:.0}; revision unknown)", canonical.display())
         }
-        Err(_) => format!("Database file: {} (timestamp and revision unknown)", canonical.display()),
+        None => format!("Database file: {} (timestamp and revision unknown)", canonical.display()),
     }
 }
 

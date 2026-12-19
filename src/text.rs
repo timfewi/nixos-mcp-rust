@@ -4,7 +4,7 @@
 //! already depend on: lengths count characters, whitespace is Unicode-aware,
 //! and case-insensitive ordering uses full case folding.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use jiff::civil::{Date, DateTime};
 use serde_json::Value;
 
 pub fn casefold(value: &str) -> String {
@@ -102,16 +102,12 @@ pub fn strings(value: Option<&Value>) -> Vec<String> {
     value.and_then(Value::as_array).map_or_else(Vec::new, |items| items.iter().map(json_text).collect())
 }
 
-/// `datetime.fromisoformat` for the timestamps upstream APIs emit. Offsets are
-/// kept, not converted: the printed date is the one the upstream wrote.
-pub fn parse_iso(value: &str) -> Option<NaiveDateTime> {
-    let normalized = value.replace('Z', "+00:00");
-    DateTime::parse_from_rfc3339(&normalized)
-        .map(|parsed| parsed.naive_local())
-        .ok()
-        .or_else(|| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f").ok())
-        .or_else(|| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S%.f").ok())
-        .or_else(|| NaiveDate::parse_from_str(&normalized, "%Y-%m-%d").ok().and_then(|day| day.and_hms_opt(0, 0, 0)))
+/// Preserve the calendar date written by the upstream, including near midnight.
+pub fn parse_iso(value: &str) -> Option<DateTime> {
+    if value.len() == 10 {
+        return value.parse::<Date>().ok().map(|day| day.at(0, 0, 0, 0));
+    }
+    value.strip_suffix('Z').unwrap_or(value).parse().ok()
 }
 
 /// Score how well an option matches a query, prioritizing path matches.
@@ -209,8 +205,10 @@ mod tests {
 
     #[test]
     fn parse_iso_keeps_written_date() {
-        assert_eq!(parse_iso("2026-01-02T23:30:00Z").map(|d| d.to_string()).as_deref(), Some("2026-01-02 23:30:00"));
+        assert_eq!(parse_iso("2026-01-02T23:30:00Z").map(|d| d.to_string()).as_deref(), Some("2026-01-02T23:30:00"));
         assert_eq!(parse_iso("2026-01-02").map(|d| d.date().to_string()).as_deref(), Some("2026-01-02"));
+        assert_eq!(parse_iso("2026-01-02T23:30:00-05:00").map(|d| d.day()), Some(2));
+        assert_eq!(parse_iso("2026-01-02 23:30:00.123").map(|d| d.millisecond()), Some(123));
         assert!(parse_iso("not a date").is_none());
     }
 }

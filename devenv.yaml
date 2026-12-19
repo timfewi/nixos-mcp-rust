@@ -5,7 +5,7 @@ inputs:
   devenv:
     url: github:cachix/devenv/v2.4.0?dir=src/modules
   nixpkgs:
-    url: github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9
+    url: github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
   project-check:
     url: github:timfewi/project-check/main
     inputs:

@@ -475,7 +475,7 @@ async fn flakehub_search_info_and_stats() {
         }
         if request.path.contains("/version/NixOS/nixpkgs/") {
             return json_reply(json!({"simplified_version": "0.1", "commit_count": 12345,
-                "published_at": "2026-01-02T03:04:05Z", "mirrored": true}));
+                "published_at": "2026-01-02T05:04:05+02:00", "mirrored": true}));
         }
         if request.path.contains("/flakes") {
             return json_reply(json!([{"org": "a", "labels": ["l"]}, {"org": "a"}, {"org": "b"}]));
