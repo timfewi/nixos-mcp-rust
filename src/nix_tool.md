@@ -10,6 +10,8 @@ INTENTS → CALLS (copy the JSON shape exactly):
 ```text
 "is package X in channel Y?"        → {"action": "info", "query": "X", "channel": "Y"}
 "is X in my locked nixpkgs?"         → {"action":"info","source":"pinned","query":"X","system":"x86_64-linux"}
+"NixOS option at my locked nixpkgs"  → {"action":"info","source":"pinned","type":"option","query":"X","system":"x86_64-linux"}
+"list pinned NixOS options under P"  → {"action":"browse","source":"pinned","query":"P","system":"x86_64-linux"}
 "list project pins without fetching" → {"action":"flake-inputs","type":"lock","flake_dir":"."}
 "find packages in NUR"               → {"action":"search","source":"nur","query":"firefox"}
 "which package ships this file?"     → {"action":"search","source":"nix-locate","query":"include/zlib.h"}
@@ -45,6 +47,9 @@ Notes:
 
 - To search NixOS _options_, use action=search with type=options. Use action=browse for
   walking a pre-indexed option tree or Noogle's function hierarchy, not for NixOS options.
+- For source=pinned, options come from the NixOS modules of the locked nixpkgs input. Modules of
+  other inputs are not included. Write `<name>` for an entry of a named set, as in
+  `services.nginx.virtualHosts.<name>.root`.
 - For flake-inputs, use flake_dir to select a project. Omit type to list archived inputs.
 - For store and flake-inputs reads, omit limit to read up to 500 lines. An explicit limit
   is used as given (up to 2000). Directory listings default to 20 entries.

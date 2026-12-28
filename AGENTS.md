@@ -15,6 +15,9 @@ See [README.md](README.md) for setup and development commands.
   `text::casefold` for case-insensitive ordering. Fix lint findings at their source.
 - Put pure logic tests beside the code, source behavior in `tests/` and wire
   behavior in `tests/protocol.rs`. The fixture in `tests/common/mod.rs` replaces
-  upstream services using `MCP_NIXOS_UPSTREAM`.
+  upstream services using `MCP_NIXOS_UPSTREAM`. Add a check to `tests/live.rs` for
+  every new source and run `just live` after changing a parser.
+- Run `just upstream` to list unreviewed changes in the Python original. Port what
+  applies and record the reviewed commit in `.upstream-revision`.
 - Use `type: summary` for commit messages. Update the Cargo manifest, lockfile and
   release notes together for a version change. Consumers pin the flake from Git.

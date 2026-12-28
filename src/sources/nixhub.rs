@@ -1,6 +1,6 @@
 //! NixHub API source (binary cache, package metadata).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
 use jiff::{Timestamp, tz::TimeZone};
@@ -135,7 +135,14 @@ async fn check_system_cache(app: &App, system: &str, info: &Value) -> Vec<String
 /// Check binary cache status for a package, per system, concurrently.
 pub async fn check_binary_cache(app: &App, name: &str, version: &str, system: &str) -> ToolResult {
     let wanted = if version.is_empty() { "latest" } else { version };
-    let data = read(fetch(app, "/v2/resolve", &[("name", name), ("version", wanted)], 15).await, Some(name))?;
+    let response = fetch(app, "/v2/resolve", &[("name", name), ("version", wanted)], 15).await;
+    if wanted != "latest" && response.as_ref().is_ok_and(|response| matches!(response.status(), 400 | 404)) {
+        return Err(error(
+            format!("Version '{wanted}' of package '{name}' not found. Use nix_versions to list versions."),
+            "NOT_FOUND",
+        ));
+    }
+    let data = read(response, Some(name))?;
     let pkg_name = data.get("name").map_or_else(|| name.to_owned(), json_text);
     let pkg_version = data.get("version").map_or_else(|| version.to_owned(), json_text);
     let empty = serde_json::Map::new();
@@ -284,10 +291,12 @@ pub async fn info_nixhub(app: &App, name: &str) -> ToolResult {
     if !programs.is_empty() {
         results.push(format!("Programs: {}", program_summary(&programs)));
     }
-    let mut platforms = strings(pkg.get("platforms"));
+    let mut platforms: BTreeSet<String> = strings(pkg.get("platforms")).into_iter().collect();
+    platforms
+        .extend(pkg.get("systems").and_then(Value::as_object).into_iter().flat_map(|systems| systems.keys().cloned()));
+    platforms.extend(store_paths.keys().cloned());
     if !platforms.is_empty() {
-        platforms.sort();
-        results.push(format!("Platforms: {}", platforms.join(", ")));
+        results.push(format!("Platforms: {}", platforms.into_iter().collect::<Vec<_>>().join(", ")));
     }
     if let Some(flake_ref) = flake_ref {
         results.extend([String::new(), "Flake Reference:".to_owned(), format!("  {flake_ref}")]);

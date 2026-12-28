@@ -14,5 +14,6 @@ pub mod noogle;
 pub mod nur;
 pub mod nvf;
 pub mod options;
+pub mod pinned_options;
 pub mod store;
 pub mod wiki;

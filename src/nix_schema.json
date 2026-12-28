@@ -16,7 +16,7 @@
       "type": "string"
     },
     "type": {
-      "description": "NixOS search: packages, options, programs, flakes. NixOS info: package, option. Flake-inputs: list (default), ls, read, lock. Store: ls, read.",
+      "description": "NixOS search: packages, options, programs, flakes. NixOS and pinned info: package (default), option. Flake-inputs: list (default), ls, read, lock. Store: ls, read.",
       "type": "string"
     },
     "channel": {
