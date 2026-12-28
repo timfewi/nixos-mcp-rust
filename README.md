@@ -79,6 +79,12 @@ the release package and runs the test suite. Tests use local upstream fixtures a
 exercise both MCP revisions over stdio. Run `just start` to serve a client until stdin
 closes. Connect to this checkout with the [local MCP configuration](.mcp.json).
 
+The fixtures cannot notice that a website changed its format. `just live` queries the
+real services and fails when a source returns too little. This project shares no code
+with the Python original, so its fixes have to be ported by hand. `just upstream`
+lists the changes made after the commit in `.upstream-revision`. Update that file once
+they are reviewed. Both run every Monday in the [upstream workflow](.github/workflows/upstream.yml).
+
 For a Cargo build on Linux or Apple Silicon, `nix develop` provides the build tools.
 Run `nix build` to produce `result/bin/mcp-nixos`, or `nix run . -- --version` for a smoke test.
 

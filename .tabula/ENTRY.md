@@ -13,3 +13,8 @@ Cargo builds the server. The package flake exposes it as an app, a package and
 an overlay. The Linux development shell supplies the Rust toolchain and the
 checks invoked by CI and the pre-commit hook. [Package](../flake.nix) ·
 [Development shell](../devenv.nix) · [Checks](../.project-checks.json) · [Recipes](../Justfile)
+
+Fixtures cover the source parsers offline. A weekly workflow queries the real
+services and lists changes in the Python original that are not reviewed yet.
+[Live checks](../tests/live.rs) · [Upstream comparison](../.upstream-changes.sh) ·
+[Workflow](../.github/workflows/upstream.yml)

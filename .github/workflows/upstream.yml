@@ -1,0 +1,40 @@
+name: Upstream
+
+on:
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Query the real services
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+
+      - name: Run the live tests
+        run: nix develop --no-write-lock-file --command cargo test --locked --test live -- --ignored
+
+  changes:
+    name: List unreviewed changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Compare with the reviewed revision
+        shell: bash
+        run: ./.upstream-changes.sh | tee -a "$GITHUB_STEP_SUMMARY"

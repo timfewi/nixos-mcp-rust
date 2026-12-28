@@ -18,6 +18,7 @@ since v3.2.0 are not included.
   as such. nix.dev searches no longer match unrelated short words. Home Manager
   options such as `__config__` keep their underscores.
 - Both tools declare that they are read-only.
+- `just live` checks the real services and `just upstream` lists unported changes.
 
 ## Rust fork
 

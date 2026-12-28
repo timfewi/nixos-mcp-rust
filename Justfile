@@ -41,6 +41,14 @@ start *args:
 test *args:
     @cargo test --locked "$@"
 
+# Query the real upstream services; accepts test name filters.
+live *args:
+    @cargo test --locked --test live -- --ignored "$@"
+
+# List changes in the original Python server that are not reviewed yet.
+upstream:
+    @./.upstream-changes.sh
+
 # Build the application.
 build *args:
     @cargo build --locked "$@"
