@@ -1,6 +1,6 @@
 [package]
 name = "mcp-nixos"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Model Context Protocol server for NixOS, Home Manager, and nix-darwin resources"
@@ -17,7 +17,7 @@ indexmap = "2"
 percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "json", "query"] }
-rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "transport-io"] }
 scraper = { version = "0.29", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

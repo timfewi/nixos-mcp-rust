@@ -30,13 +30,14 @@ async fn package_search_shows_attr_names_and_counts_rendered_hits() {
 async fn programs_search_keeps_only_exact_programs_and_skips_rescore() {
     let fixture = with_es(|_| {
         es_hits(vec![
-            json!({"package_pname": "ripgrep", "package_programs": ["rg"]}),
+            json!({"package_pname": "rg-source", "package_attr_name": "ripgrep", "package_programs": ["rg"]}),
             json!({"package_pname": "other", "package_programs": ["rgx"]}),
         ])
     });
     let text = call(&fixture.app(), json!({"action": "search", "query": "RG", "type": "programs"})).await;
     assert_eq!(text, "Found 1 programs matching 'RG':\n\n* rg (provided by ripgrep)");
-    assert!(!fixture.request_bodies().contains("rescore"));
+    let sent = fixture.request_bodies();
+    assert!(!sent.contains("rescore") && sent.contains(r#"{"term":{"package_programs":"rg"}}"#), "{sent}");
 }
 
 #[tokio::test]
@@ -143,6 +144,29 @@ async fn elasticsearch_failures_surface_as_api_errors() {
     let fixture = with_es(|_| status(502));
     let text = call(&fixture.app(), json!({"action": "search", "query": "x"})).await;
     assert!(text.starts_with("Error (ERROR): API error: 502 Server Error: Bad Gateway for url: "), "{text}");
+}
+
+#[tokio::test]
+async fn transient_gateway_errors_are_retried() {
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let fixture = with_es(move |_| match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+        0 => status(503),
+        1 => status(504),
+        _ => es_hits(vec![json!({"package_pname": "a", "package_pversion": "1"})]),
+    });
+    let text = call(&fixture.app(), json!({"action": "search", "query": "a"})).await;
+    assert_eq!(text, "Found 1 packages matching 'a':\n\n* a (1)");
+    assert_eq!(fixture.count("_search"), 3);
+}
+
+#[tokio::test]
+async fn permanent_errors_are_not_retried() {
+    for code in [400, 500] {
+        let fixture = with_es(move |_| status(code));
+        let text = call(&fixture.app(), json!({"action": "search", "query": "a"})).await;
+        assert!(text.starts_with(&format!("Error (ERROR): API error: {code}")), "{text}");
+        assert_eq!(fixture.count("_search"), 1);
+    }
 }
 
 #[tokio::test]
@@ -321,11 +345,12 @@ async fn nixvim_layout_changes_fail_loudly() {
 fn noogle() -> Reply {
     json_reply(json!({"data": [
         {"meta": {"path": ["lib", "lists", "concatMap"], "signature": "concatMap :: f"},
-         "content": {"content": "<p>Map and concat</p>"}},
+         "content": {"content": "Map and\n\nconcat <nixpkgs>"}},
         {"meta": {"path": ["lib", "lists", "map"], "aliases": [["builtins", "map"]]},
-         "content": {"content": "Maps", "example": "<code>map f xs</code>"}},
+         "content": {"content": "Maps", "example": "map f xs"}},
         {"meta": {"path": ["builtins", "add"], "primop_meta": {"arity": 2, "args": ["a", "b"]},
-                  "position": {"file": "x.nix", "line": 3}}, "content": null}
+                  "attr_expr": "add = a: b: a + b;",
+                  "position": {"file": "/nix/store/abc-source/x.nix", "line": 3}}, "content": null}
     ]}))
 }
 
@@ -336,12 +361,14 @@ async fn noogle_ranks_exact_names_and_survives_null_content() {
     let text = call(&app, json!({"action": "search", "source": "noogle", "query": "map"})).await;
     let order: Vec<&str> = text.lines().filter(|line| line.starts_with("* ")).collect();
     assert_eq!(order, ["* lib.lists.map", "* lib.lists.concatMap"]);
+    assert!(text.contains("\n  Map and concat <nixpkgs>"), "{text}");
 
     // Upstream documents can carry `"content": null`; these must still render.
     let text = call(&app, json!({"action": "info", "source": "noogle", "query": "builtins.add"})).await;
     assert_eq!(
         text,
-        "Noogle Function: builtins.add\nPath: builtins.add\nPrimop: Yes (arity: 2, args: a, b)\n\nSource: x.nix:3"
+        "Noogle Function: builtins.add\nPath: builtins.add\nPrimop: Yes (arity: 2, args: a, b)\n\n\
+         Definition:\nadd = a: b: a + b;\n\nSource: x.nix:3"
     );
     let alias = call(&app, json!({"action": "info", "source": "noogle", "query": "builtins.map"})).await;
     assert!(alias.starts_with("Noogle Function: lib.lists.map"), "{alias}");
@@ -349,12 +376,67 @@ async fn noogle_ranks_exact_names_and_survives_null_content() {
     assert!(stats.contains("* Total functions: 3\n* With type signatures: 1\n* With documentation: 2"), "{stats}");
 }
 
+fn nvf_option(name: &str) -> String {
+    format!(
+        r##"<div class="option" id="option-{name}"><h3 class="option-name"><a class="option-anchor">{name}</a></h3>
+<div class="option-description"><p>Enable LSP</p></div>
+<dl class="option-details"><dt>Type</dt><dd class="option-value"><code>boolean</code></dd></dl></div>"##
+    )
+}
+
+fn nvf_page(indexed: &str) -> String {
+    format!(
+        r##"{}<div class="options-chunk" data-src="assets/one.html"></div>
+<div class="options-chunk" data-src="assets/two.html"></div>
+<script type="application/json" id="options-chunk-manifest">{{"option_chunks":{indexed}}}</script>"##,
+        nvf_option("vim.a")
+    )
+}
+
+#[tokio::test]
+async fn nvf_loads_every_chunk_once() {
+    let fixture = serve(|request| match request.path.rsplit('/').next() {
+        Some("options.html") => ok(nvf_page(r#"{"option-vim.a":0,"option-vim.b":0,"option-vim.c":1}"#)),
+        Some("one.html") => ok(nvf_option("vim.a") + &nvf_option("vim.b")),
+        Some("two.html") => ok(nvf_option("vim.c")),
+        _ => status(404),
+    });
+    let app = fixture.app();
+    let stats = call(&app, json!({"action": "stats", "source": "nvf"})).await;
+    assert!(stats.contains("* Total options: 3"), "{stats}");
+    let found = call(&app, json!({"action": "search", "source": "nvf", "query": "vim.c"})).await;
+    assert!(found.contains("* vim.c\n  Type: boolean\n  Enable LSP"), "{found}");
+    assert_eq!((fixture.count("options.html"), fixture.count("assets/")), (1, 2));
+}
+
+#[tokio::test]
+async fn nvf_rejects_an_incomplete_catalogue() {
+    for (index, expected) in [
+        (r#"{"option-vim.a":0,"option-vim.gone":1}"#, "1 indexed options missing (e.g. vim.gone)"),
+        ("{}", "chunk index missing or empty"),
+    ] {
+        let fixture =
+            serve(
+                move |request| {
+                    if request.path.ends_with("options.html") { ok(nvf_page(index)) } else { ok(nvf_option("vim.a")) }
+                },
+            );
+        let text = call(&fixture.app(), json!({"action": "search", "source": "nvf", "query": "a"})).await;
+        assert!(text.starts_with("Error (API_ERROR)") && text.contains(expected), "{text}");
+    }
+    let fixture =
+        serve(
+            |request| {
+                if request.path.ends_with("options.html") { ok(nvf_page(r#"{"option-vim.a":0}"#)) } else { status(404) }
+            },
+        );
+    let text = call(&fixture.app(), json!({"action": "stats", "source": "nvf"})).await;
+    assert!(text.starts_with("Error (API_ERROR): Failed to fetch NVF options: 404"), "{text}");
+}
+
 #[tokio::test]
 async fn nvf_normalizes_wrapped_paths() {
-    let page = r##"<div class="options-container">
-<div class="option"><div class="option-name"><a class="option-anchor" href="#o">vim.lsp.enable</a></div>
-<div class="option-type">Type: boolean</div><div class="option-description">Enable LSP</div></div></div>"##;
-    let fixture = serve(move |_| ok(page));
+    let fixture = serve(move |_| ok(nvf_option("vim.lsp.enable")));
     let app = fixture.app();
     let text =
         call(&app, json!({"action": "info", "source": "nvf", "query": "programs.nvf.settings.vim.lsp.enable"})).await;
@@ -400,12 +482,35 @@ async fn wiki_search_and_info() {
 }
 
 #[tokio::test]
+async fn wiki_search_skips_translations_and_redirects() {
+    let fixture = serve(|_| {
+        json_reply(json!({"query": {
+            "search": [
+                {"title": "Flakes/zh", "snippet": "x"}, {"title": "Flake", "snippet": ""},
+                {"title": "Flakes", "snippet": "''Pure'' [[Nix|evaluation]]"}, {"title": "Other", "snippet": "y"}
+            ],
+            "pages": {"1": {"title": "Flake", "redirect": ""}, "2": {"title": "Flakes"}}
+        }}))
+    });
+    let text = call(&fixture.app(), json!({"action": "search", "source": "wiki", "query": "flakes", "limit": 1})).await;
+    assert_eq!(
+        text,
+        "Found 1 wiki articles matching 'flakes':\n\n* Flakes\n  https://wiki.nixos.org/wiki/Flakes\n  Pure evaluation"
+    );
+    assert!(fixture.request_bodies().contains("srlimit=11"), "filtered results need spares");
+
+    let fixture = serve(|_| json_reply(json!({"query": {"search": [{"title": "Nur/de", "snippet": "z"}]}})));
+    let text = call(&fixture.app(), json!({"action": "search", "source": "wiki", "query": "nur"})).await;
+    assert!(text.contains("* Nur/de"), "a translation is better than no result: {text}");
+}
+
+#[tokio::test]
 async fn nixdev_search_and_page_fetch() {
     let fixture = serve(|request| {
         if request.path.ends_with("searchindex.js") {
             return ok(
                 r#"Search.setIndex({"docnames":["tutorials/flakes","reference"],"titles":["Flakes","Reference"],
-                "terms":{"flake":[0,1],"flakeref":1},"titleterms":{"flake":0}})"#,
+                "terms":{"flake":[0,1],"flakeref":1,"non":1},"titleterms":{"flake":0}})"#,
             );
         }
         if request.path.contains("big.md") {
@@ -420,6 +525,8 @@ async fn nixdev_search_and_page_fetch() {
     let text = call(&app, json!({"action": "search", "source": "nix-dev", "query": "flakes"})).await;
     let first = text.lines().nth(2);
     assert_eq!(first, Some("* Flakes"), "{text}");
+    let noise = call(&app, json!({"action": "search", "source": "nix-dev", "query": "nonsensezz"})).await;
+    assert_eq!(noise, "No nix.dev documentation found matching 'nonsensezz'");
     let page =
         call(&app, json!({"action": "info", "source": "nix-dev", "query": "https://nix.dev/tutorials/x.html"})).await;
     assert_eq!(
@@ -542,6 +649,11 @@ async fn binary_cache_reports_per_system_status() {
     assert_eq!(filtered, "Error (NOT_FOUND): System 'riscv' not available. Available: aarch64-darwin, x86_64-linux");
     let missing = call(&app, json!({"action": "cache", "query": "nope"})).await;
     assert_eq!(missing, "Error (NOT_FOUND): Package 'nope' not found");
+    let version = call(&app, json!({"action": "cache", "query": "nope", "version": "9"})).await;
+    assert_eq!(
+        version,
+        "Error (NOT_FOUND): Version '9' of package 'nope' not found. Use nix_versions to list versions."
+    );
 }
 
 #[tokio::test]
@@ -556,7 +668,7 @@ fn nixhub_pkg() -> Reply {
     json_reply(json!([
         {"name": "hello", "version": "2.12", "summary": "Greets", "license": "GPL", "homepage": "https://h",
          "platforms": ["x86_64-linux"], "commit_hash": commit, "last_updated": "2026-01-02T00:00:00Z",
-         "systems": {"x86_64-linux": {"programs": ["hello"], "attr_paths": ["hello"]}}},
+         "systems": {"x86_64-linux": {"programs": ["hello"], "attr_paths": ["hello"]}, "aarch64-linux": {}}},
         {"name": "hello", "version": "2.11"}
     ]))
 }
@@ -579,6 +691,7 @@ async fn nixhub_info_merges_pkg_and_resolve() {
         "{text}"
     );
     assert!(text.contains("Store Paths:\n  x86_64-linux: /nix/store/"), "{text}");
+    assert!(text.contains("Platforms: aarch64-linux, x86_64-linux\n"), "{text}");
 }
 
 #[tokio::test]
@@ -632,6 +745,8 @@ async fn routing_rejects_bad_arguments_with_guidance() {
         (json!({"action": "cache", "channel": "stable", "query": "ripgrep"}), "does not support a channel"),
         (json!({"action": "cache", "channel": "unstable", "query": "ripgrep"}), "does not support a channel"),
         (json!({"action": "cache"}), "Package name required for cache action"),
+        (json!({"action": "browse", "source": "pinned", "channel": "stable"}), "Omit channel"),
+        (json!({"action": "info", "source": "pinned", "type": "flakes", "query": "x"}), "must be package or option"),
         (json!({"action": "store", "type": "read", "query": "/nix/store/x", "limit": 2001}), "Limit must be 1-2000"),
     ] {
         let text = call(&app, args.clone()).await;

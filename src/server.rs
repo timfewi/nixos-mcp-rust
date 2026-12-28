@@ -13,6 +13,7 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 
@@ -42,7 +43,7 @@ use crate::sources::noogle::{browse_noogle, info_noogle, search_noogle, stats_no
 use crate::sources::nvf::{browse_nvf, info_nvf, search_nvf, stats_nvf};
 use crate::sources::store::{store_ls, store_read};
 use crate::sources::wiki::{info_wiki, search_wiki};
-use crate::sources::{locate, nur};
+use crate::sources::{locate, nur, pinned_options};
 use crate::text::str_of;
 use crate::tool_error::{ToolError, ToolResult, err, error};
 
@@ -199,6 +200,13 @@ fn unsupported(params: &NixParams) -> ToolError {
     err(format!("Action '{}' is not available for source={}", params.action, params.source))
 }
 
+fn reject_pinned_channel(params: &NixParams) -> Result<(), ToolError> {
+    if params.channel.is_some() {
+        return Err(err("Pinned lookups use flake.lock. Omit channel."));
+    }
+    Ok(())
+}
+
 async fn search(app: &App, params: &NixParams, limit: i64) -> ToolResult {
     let NixParams { query, source, kind, channel, .. } = params;
     let channel = channel.as_deref().unwrap_or("unstable");
@@ -249,8 +257,15 @@ async fn info(app: &App, params: &NixParams) -> ToolResult {
         Source::Microvm => module_options::info(app, Microvm, query).await,
         Source::FlakeParts => module_options::info(app, FlakeParts, query).await,
         Source::Nur => nur::info(app, query).await,
-        Source::Pinned if channel.is_some() => Err(err("Pinned package info uses flake.lock. Omit channel.")),
-        Source::Pinned => pinned_info(&params.flake_dir, &params.input, query, &params.system).await,
+        Source::Pinned => {
+            let NixParams { flake_dir, input, system, .. } = params;
+            reject_pinned_channel(params)?;
+            match kind.unwrap_or(Kind::Package) {
+                Kind::Package | Kind::Packages => pinned_info(flake_dir, input, query, system).await,
+                Kind::Option | Kind::Options => pinned_options::info(flake_dir, input, query, system).await,
+                _ => Err(err("For pinned info, type must be package or option")),
+            }
+        }
         Source::HomeManager => info_html_options(app, HomeManager, query).await,
         Source::Darwin => info_html_options(app, Darwin, query).await,
         Source::Flakehub => info_flakehub(app, query).await,
@@ -296,6 +311,11 @@ async fn browse(app: &App, params: &NixParams, limit: i64) -> ToolResult {
         Source::Nixvim => browse_nixvim(app, query, limit).await,
         Source::Nvf => browse_nvf(app, query, limit).await,
         Source::Noogle => browse_noogle(app, query, limit).await,
+        Source::Pinned => {
+            let NixParams { flake_dir, input, system, .. } = params;
+            reject_pinned_channel(params)?;
+            pinned_options::browse(flake_dir, input, query, system, limit as usize).await
+        }
         _ => Err(unsupported(params)),
     }
 }
@@ -431,11 +451,15 @@ fn nix_schema() -> Arc<JsonObject> {
     schema
 }
 
+/// Neither tool changes projects or system configuration. Archiving flake inputs
+/// only adds fetched sources to the Nix store.
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    let read_only = || ToolAnnotations::new().read_only(true);
     vec![
-        Tool::new("nix", NIX_DESCRIPTION, nix_schema()).with_title("Nix"),
+        Tool::new("nix", NIX_DESCRIPTION, nix_schema()).with_title("Nix").with_annotations(read_only()),
         Tool::new("nix_versions", "Get package version history from NixHub.io.", schema(NIX_VERSIONS_SCHEMA))
-            .with_title("Nix Versions"),
+            .with_title("Nix Versions")
+            .with_annotations(read_only()),
     ]
 });
 

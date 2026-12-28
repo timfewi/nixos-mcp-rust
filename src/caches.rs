@@ -3,19 +3,20 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
 use indexmap::IndexMap;
+use regex::Regex;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::config::{
     DARWIN_URL, FALLBACK_STABLE_ALIAS, FALLBACK_UNSTABLE_ALIAS, FLAKE_INDEX, GITHUB_API, HOME_MANAGER_URL,
-    NIXDEV_SEARCH_INDEX, NIXOS_API, NIXVIM_OPTIONS_CHUNKS_BASE, NOOGLE_API, NVF_OPTIONS_URL,
+    NIXDEV_SEARCH_INDEX, NIXOS_API, NIXVIM_OPTIONS_CHUNKS_BASE, NOOGLE_API,
 };
-use crate::html::{self, get_text, selector, strip_html};
+use crate::html::{self, strip_html};
 use crate::http::{FetchError, Http};
 use crate::sources::options::OptionDoc;
 use crate::text::{collapse, json_text, str_of, strings, strip, truthy};
@@ -94,7 +95,7 @@ async fn list_aliases(http: &Http) -> Channels {
 
 async fn document_count(http: &Http, alias: &str) -> Option<i64> {
     let request = http.post_es(&format!("{NIXOS_API}/{alias}/_count"), &json!({"query": {"match_all": {}}}));
-    let data = http.send(request, 10).await.ok()?.ok().ok()?.json().ok()?;
+    let data = http.send_once(request, 10).await.ok()?.ok().ok()?.json().ok()?;
     data.get("count")?.as_i64().filter(|count| *count >= 0)
 }
 
@@ -116,7 +117,7 @@ async fn pick_index(http: &Http, mut candidates: Vec<(u64, String)>) -> Option<(
 async fn final_release_tag(http: &Http, version: &str) -> bool {
     let tag = format!("refs/tags/{version}");
     let request = http.get(&format!("{GITHUB_API}/repos/NixOS/nixpkgs/git/ref/tags/{version}"));
-    http.send(request, 4)
+    http.send_once(request, 4)
         .await
         .is_ok_and(|response| response.status() == 200 && response.json().is_ok_and(|data| str_of(&data, "ref") == tag))
 }
@@ -321,68 +322,6 @@ fn nixvim_option(option: &Value) -> OptionDoc {
     }
 }
 
-/// Extract a field as readable plain text, preserving code blocks.
-fn nvf_field(option: scraper::ElementRef<'_>, css: &str, label: &str) -> String {
-    let Some(field) = option.select(&selector(css)).next() else {
-        return String::new();
-    };
-    let preserve_lines = field.select(&selector("pre")).next().is_some();
-    let joined = get_text(field, if preserve_lines { "\n" } else { " " }, true);
-    let value = match joined.strip_prefix(label).filter(|_| !label.is_empty()) {
-        Some(rest) => rest.trim_start(),
-        None => joined.as_str(),
-    };
-    if preserve_lines {
-        let lines: Vec<&str> = value.lines().map(str::trim_end).collect();
-        strip(&lines.join("\n")).to_owned()
-    } else {
-        collapse(value)
-    }
-}
-
-/// Parse normalized NVF option records from `options.html`.
-pub fn parse_nvf_options(html: &str) -> Vec<OptionDoc> {
-    let doc = scraper::Html::parse_document(html);
-    let base = reqwest::Url::parse(NVF_OPTIONS_URL).ok();
-    let join = |href: &str| {
-        base.as_ref().and_then(|base| base.join(href).ok()).map_or_else(|| href.to_owned(), |url| url.to_string())
-    };
-    let anchor_css = selector(".option-name .option-anchor");
-    let declared_css = selector(".option-declared a[href]");
-    let mut options = Vec::new();
-    for option in doc.select(&selector(".options-container .option")) {
-        let Some(anchor) = option.select(&anchor_css).next() else {
-            continue;
-        };
-        let name = get_text(anchor, " ", true);
-        if name != "vim" && !name.starts_with("vim.") {
-            continue;
-        }
-        let url = match anchor.value().attr("href") {
-            Some(href) => join(href),
-            None => match option.value().attr("id").filter(|id| !id.is_empty()) {
-                Some(id) => format!("{NVF_OPTIONS_URL}#{id}"),
-                None => NVF_OPTIONS_URL.to_owned(),
-            },
-        };
-        options.push(OptionDoc {
-            name,
-            r#type: nvf_field(option, ".option-type", "Type:"),
-            description: nvf_field(option, ".option-description", ""),
-            default: nvf_field(option, ".option-default", "Default:"),
-            example: nvf_field(option, ".option-example", "Example:"),
-            declarations: option
-                .select(&declared_css)
-                .filter_map(|declared| declared.value().attr("href"))
-                .map(join)
-                .collect(),
-            url,
-            ..OptionDoc::default()
-        });
-    }
-    options
-}
-
 /// The Sphinx search index, reduced to the fields search reads. A term seen in
 /// a single document is stored upstream as a bare int; here it is always a list.
 #[derive(Debug, Default)]
@@ -430,12 +369,24 @@ pub struct NoogleDoc {
     pub path: String,
     pub signature: String,
     pub aliases: Vec<String>,
+    /// Markdown, as published. Tags such as `<nixpkgs>` are Nix syntax, not HTML.
     pub description: String,
     pub example: String,
+    /// The Nix expression that defines the function. A partially applied function
+    /// is defined by its own binding, its lambda belongs to the generic wrapper.
+    pub definition: String,
     /// Primop arity and argument names, for builtins.
     pub primop: Option<(String, Vec<String>)>,
     pub position_file: String,
     pub position_line: Option<String>,
+}
+
+static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| crate::text::regex(r"\n{3,}"));
+static STORE_ROOT: LazyLock<Regex> = LazyLock::new(|| crate::text::regex(r"^/nix/store/[^/]+/"));
+
+fn markdown(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    BLANK_LINES.replace_all(strip(&text), "\n\n").into_owned()
 }
 
 fn dotted(parts: &Value) -> String {
@@ -467,27 +418,46 @@ impl NoogleDoc {
             .into_iter()
             .flatten()
             .find(|value| truthy(value))
-            .map(|value| strip_html(&json_text(value)))
+            .map(|value| markdown(&json_text(value)))
             .unwrap_or_default();
+        let applied = meta.get("count_applied").and_then(Value::as_u64).is_some_and(|count| count > 0);
+        let (first, second) = if applied { ("attr", "lambda") } else { ("lambda", "attr") };
+        let definition = [first, second]
+            .iter()
+            .map(|origin| strip(str_of(meta, &format!("{origin}_expr"))))
+            .find(|expression| !expression.is_empty())
+            .unwrap_or_default()
+            .to_owned();
         let primop = meta
             .get("primop_meta")
             .and_then(|primop| Some((primop.get("arity").filter(|arity| !arity.is_null())?, primop)))
             .map(|(arity, primop)| (json_text(arity), strings(primop.get("args"))));
-        let position = meta.get("position").unwrap_or(&Value::Null);
+        let position = [
+            meta.get("position"),
+            meta.get(format!("{first}_position")),
+            meta.get(format!("{second}_position")),
+            meta.pointer("/content_meta/position"),
+            content.pointer("/source/position"),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|position| !str_of(position, "file").is_empty())
+        .unwrap_or(&Value::Null);
         Self {
             path,
             signature,
             aliases,
             description,
-            example: strip_html(str_of(content, "example")),
+            example: markdown(str_of(content, "example")),
+            definition,
             primop,
-            position_file: str_of(position, "file").to_owned(),
+            position_file: STORE_ROOT.replace(str_of(position, "file"), "").into_owned(),
             position_line: position.get("line").filter(|line| truthy(line)).map(json_text),
         }
     }
 }
 
-fn describe(err: &FetchError, what: &str, index: &str) -> String {
+pub(crate) fn describe(err: &FetchError, what: &str, index: &str) -> String {
     match err {
         FetchError::Timeout => format!("Timeout fetching {what}"),
         FetchError::Parse(msg) => format!("Failed to parse {index}: {msg}"),
@@ -535,7 +505,7 @@ impl HtmlSource {
     }
 }
 
-async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(work).await.map_err(|err| err.to_string())
 }
 
@@ -599,16 +569,7 @@ impl Caches {
 
     pub async fn nvf_options(&self, http: &Http) -> Result<Arc<Vec<OptionDoc>>, String> {
         self.nvf
-            .get_or_try_init(|| async {
-                let fetch = |err: FetchError| describe(&err, "NVF options", "NVF options");
-                let resp = http.send(http.get(NVF_OPTIONS_URL), 30).await.and_then(|r| r.ok()).map_err(fetch)?;
-                let page = resp.text();
-                let options = off_thread(move || parse_nvf_options(&page)).await?;
-                if options.is_empty() {
-                    return Err("Failed to parse NVF options: no canonical vim.* options found".to_owned());
-                }
-                Ok(Arc::new(options))
-            })
+            .get_or_try_init(|| async { crate::sources::nvf::fetch_options(http).await.map(Arc::new) })
             .await
             .cloned()
     }
@@ -702,15 +663,29 @@ mod tests {
                 "primop_meta": {"arity": 2, "args": ["a", "b"]},
                 "position": {"file": "lib/strings.nix", "line": 12}
             },
-            "content": {"content": "<p>Joins &amp; more</p>", "example": "<code>x</code>"}
+            "content": {"content": "\nJoins <nixpkgs>\n\n\n\n```nix\nx\n```\n", "example": "x"}
         }));
         assert_eq!(doc.path, "lib.strings.concat");
         assert_eq!(doc.signature, "concat :: a -> a");
         assert_eq!(doc.aliases, ["lib.concat", "other"]);
-        assert_eq!(doc.description, "Joins & more");
+        assert_eq!(doc.description, "Joins <nixpkgs>\n\n```nix\nx\n```");
         assert_eq!(doc.example, "x");
         assert_eq!(doc.primop, Some(("2".to_owned(), vec!["a".to_owned(), "b".to_owned()])));
         assert_eq!(doc.position_line.as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn noogle_definition_and_position_follow_partial_application() {
+        let doc = |applied: u64| {
+            NoogleDoc::from_json(&json!({"meta": {
+                "path": ["lib", "f"], "position": null, "count_applied": applied,
+                "attr_expr": "f = g 1;", "attr_position": {"file": "/nix/store/abc-source/lib/a.nix", "line": 1},
+                "lambda_expr": "g = x: y: x;", "lambda_position": {"file": "/nix/store/abc-source/lib/b.nix", "line": 2}
+            }}))
+        };
+        let (plain, applied) = (doc(0), doc(1));
+        assert_eq!((plain.definition.as_str(), plain.position_file.as_str()), ("g = x: y: x;", "lib/b.nix"));
+        assert_eq!((applied.definition.as_str(), applied.position_file.as_str()), ("f = g 1;", "lib/a.nix"));
     }
 
     #[test]
@@ -722,23 +697,5 @@ mod tests {
         assert_eq!(doc.path, "builtins.map");
         assert_eq!(doc.signature, "a -> b");
         assert_eq!(doc.description, "doc");
-    }
-
-    #[test]
-    fn nvf_parser_reads_canonical_options_only() {
-        let html = r##"<div class="options-container">
-<div class="option" id="o1"><div class="option-name"><a class="option-anchor" href="#opt-vim.lsp">vim.lsp</a></div>
-<div class="option-type">Type: boolean</div><div class="option-description">Enable   LSP</div>
-<div class="option-default">Default: <pre>false
-</pre></div><div class="option-declared"><a href="https://x.dev/a.nix">a.nix</a></div></div>
-<div class="option"><div class="option-name"><a class="option-anchor">programs.other</a></div></div></div>"##;
-        let options = parse_nvf_options(html);
-        assert_eq!(options.len(), 1);
-        assert_eq!(options[0].name, "vim.lsp");
-        assert_eq!(options[0].r#type, "boolean");
-        assert_eq!(options[0].description, "Enable LSP");
-        assert_eq!(options[0].default, "false");
-        assert_eq!(options[0].declarations, ["https://x.dev/a.nix"]);
-        assert_eq!(options[0].url, "https://nvf.notashelf.dev/options.html#opt-vim.lsp");
     }
 }

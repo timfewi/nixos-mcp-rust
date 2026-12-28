@@ -15,7 +15,8 @@ use crate::tool_error::{ToolResult, err, error};
 const MAX_MD_BYTES: usize = 200 * 1024;
 
 /// Shortest index stem allowed to match by prefix; below this prefix matches
-/// are noise rather than stems.
+/// are noise rather than stems. Longer words need a stem of half their length:
+/// `nonsense` must not match `non`.
 const MIN_STEM_LEN: usize = 3;
 
 /// Score documents by term matches. Sphinx stores Porter-stemmed terms and the
@@ -32,7 +33,8 @@ fn score_documents(index: &NixDevIndex, query: &str) -> Vec<(usize, i64)> {
     let query_lower = query.to_lowercase();
     for term in crate::text::words(&query_lower) {
         let chars: Vec<char> = term.chars().collect();
-        let mut stems: HashSet<String> = (MIN_STEM_LEN..chars.len()).map(|k| chars[..k].iter().collect()).collect();
+        let mut stems: HashSet<String> =
+            (MIN_STEM_LEN.max(chars.len() / 2)..chars.len()).map(|k| chars[..k].iter().collect()).collect();
         stems.insert(term.to_owned());
         for (stem_index, exact_weight, partial_weight) in [(&index.terms, 2, 1), (&index.titleterms, 5, 0)] {
             for stem in &stems {

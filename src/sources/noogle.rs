@@ -3,8 +3,10 @@
 use crate::App;
 use crate::caches::NoogleDoc;
 use crate::sources::options::prefix_matches;
-use crate::text::{by_count, by_count_then_key, casefold, commas, ellipsize, strip, tally};
+use crate::text::{by_count, by_count_then_key, casefold, collapse, commas, ellipsize, strip, tally};
 use crate::tool_error::{ToolError, ToolResult, error};
+
+const DEFINITION_LIMIT: usize = 2500;
 
 fn api_error(failure: String) -> ToolError {
     error(failure, "API_ERROR")
@@ -47,7 +49,7 @@ pub async fn search_noogle(app: &App, query: &str, limit: i64) -> ToolResult {
             results.push(format!("  Type: {}", ellipsize(&doc.signature, 100)));
         }
         if !doc.description.is_empty() {
-            results.push(format!("  {}", ellipsize(&doc.description, 200)));
+            results.push(format!("  {}", ellipsize(&collapse(&doc.description), 200)));
         }
         if !doc.aliases.is_empty() {
             results.push(format!("  Aliases: {}", doc.aliases[..doc.aliases.len().min(3)].join(", ")));
@@ -115,6 +117,11 @@ pub async fn info_noogle(app: &App, name: &str) -> ToolResult {
         results.push(ellipsize(&doc.example, 500));
         results.push(String::new());
     }
+    if !doc.definition.is_empty() {
+        results.push("Definition:".to_owned());
+        results.push(ellipsize(&doc.definition, DEFINITION_LIMIT));
+        results.push(String::new());
+    }
     if !doc.position_file.is_empty() {
         results.push(match &doc.position_line {
             Some(line) => format!("Source: {}:{line}", doc.position_file),
@@ -124,9 +131,12 @@ pub async fn info_noogle(app: &App, name: &str) -> ToolResult {
     Ok(strip(&results.join("\n")).to_owned())
 }
 
-/// `lib.strings.concat` -> `lib.strings`; dot-less paths are their own category.
+/// `lib.strings.concat` -> `lib.strings`, `builtins.map` -> `builtins`; dot-less
+/// paths are their own category.
 fn category(path: &str) -> &str {
-    path.match_indices('.').nth(1).map_or(path, |(end, _)| &path[..end])
+    let mut dots = path.match_indices('.').map(|(end, _)| end);
+    let first = dots.next();
+    dots.next().or(first).map_or(path, |end| &path[..end])
 }
 
 fn categories(docs: &[NoogleDoc]) -> Vec<(String, i64)> {
@@ -188,7 +198,7 @@ fn browse(docs: &[NoogleDoc], prefix: &str, limit: usize) -> String {
             results.push(format!("  Type: {}", ellipsize(&doc.signature, 80)));
         }
         if !doc.description.is_empty() {
-            results.push(format!("  {}", ellipsize(&doc.description, 150)));
+            results.push(format!("  {}", ellipsize(&collapse(&doc.description), 150)));
         }
         results.push(String::new());
     }
@@ -233,9 +243,10 @@ mod tests {
     }
 
     #[test]
-    fn categories_take_two_segments() {
+    fn categories_name_the_enclosing_module() {
         assert_eq!(category("lib.strings.concat"), "lib.strings");
-        assert_eq!(category("lib.id"), "lib.id");
+        assert_eq!(category("pkgs.a.b.c"), "pkgs.a");
+        assert_eq!(category("lib.id"), "lib");
         assert_eq!(category("map"), "map");
     }
 }

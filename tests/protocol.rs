@@ -103,6 +103,7 @@ fn tool_list_is_deterministic_and_cacheable() {
     assert_eq!(names, ["nix", "nix_versions"]);
     assert!(tools[0]["description"].as_str().unwrap().contains("INTENTS"));
     assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    assert!(tools.iter().all(|tool| tool["annotations"]["readOnlyHint"] == true), "{first}");
     let schema = &tools[0]["inputSchema"];
     assert_eq!(schema["required"], json!(["action"]));
     let properties = &schema["properties"];

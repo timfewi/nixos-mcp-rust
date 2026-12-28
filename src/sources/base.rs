@@ -156,7 +156,7 @@ async fn channel_revision(app: &App, listing: &ChannelListing, index: &str) -> R
         .get(&format!("{GITHUB_API}/repos/NixOS/nixpkgs/commits/{branch}"))
         .header(ACCEPT, "application/vnd.github+json")
         .header(USER_AGENT, crate::config::USER_AGENT);
-    if let Ok(resp) = app.http.send(request, 4).await {
+    if let Ok(resp) = app.http.send_once(request, 4).await {
         let data = if resp.status() == 200 { resp.json().ok() } else { None };
         let rev = data.as_ref().map_or("", |data| str_of(data, "sha"));
         if !rev.is_empty() {

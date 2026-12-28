@@ -37,20 +37,21 @@ and use `mcp-nixos.packages.${system}.default`. The flake also exports
 
 Pass these arguments to the named tool in your MCP client.
 
-| Lookup                                   | Tool           | Arguments                                                                                       |
-| ---------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------- |
-| Package in a release channel             | `nix`          | `{"action":"info","query":"ripgrep","channel":"stable"}`                                        |
-| Home Manager options                     | `nix`          | `{"action":"browse","source":"home-manager","query":"programs.git"}`                            |
-| Inputs in the local lockfile             | `nix`          | `{"action":"flake-inputs","type":"lock","flake_dir":"."}`                                       |
-| Package at the project's pinned revision | `nix`          | `{"action":"info","source":"pinned","query":"ripgrep","flake_dir":".","system":"x86_64-linux"}` |
-| Cached binary for a system               | `nix`          | `{"action":"cache","query":"hello","system":"aarch64-linux"}`                                   |
-| Versions and nixpkgs commits             | `nix_versions` | `{"package":"ripgrep","limit":3}`                                                               |
+| Lookup                                   | Tool           | Arguments                                                                                                     |
+| ---------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------- |
+| Package in a release channel             | `nix`          | `{"action":"info","query":"ripgrep","channel":"stable"}`                                                      |
+| Home Manager options                     | `nix`          | `{"action":"browse","source":"home-manager","query":"programs.git"}`                                          |
+| Inputs in the local lockfile             | `nix`          | `{"action":"flake-inputs","type":"lock","flake_dir":"."}`                                                     |
+| Package at the project's pinned revision | `nix`          | `{"action":"info","source":"pinned","query":"ripgrep","flake_dir":".","system":"x86_64-linux"}`               |
+| Option at the project's pinned revision  | `nix`          | `{"action":"info","source":"pinned","type":"option","query":"services.nginx.enable","system":"x86_64-linux"}` |
+| Cached binary for a system               | `nix`          | `{"action":"cache","query":"hello","system":"aarch64-linux"}`                                                 |
+| Versions and nixpkgs commits             | `nix_versions` | `{"package":"ripgrep","limit":3}`                                                                             |
 
 Online queries use the upstream catalogues directly. Local queries run on the
 server's machine. Set `flake_dir` to the project directory when the client starts
-the server elsewhere. Pinned package evaluation and flake archiving require the Nix
-CLI. File lookup requires `nix-locate` and a nix-index database. Use
-`NIX_INDEX_DATABASE` to select its directory.
+the server elsewhere. Pinned lookups and flake archiving require the Nix CLI. Pinned
+options cover the NixOS modules of the locked nixpkgs input. File lookup requires
+`nix-locate` and a nix-index database. Use `NIX_INDEX_DATABASE` to select its directory.
 
 See the [tool reference](src/nix_tool.md) for examples. The MCP `tools/list`
 response includes the accepted `action`, `source` and `type` values.

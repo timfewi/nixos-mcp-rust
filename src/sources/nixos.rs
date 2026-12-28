@@ -34,6 +34,24 @@ const OPTION_SEARCH_FIELDS: [&str; 4] =
 const PACKAGE_PHRASE_FIELDS: [&str; 2] = ["package_description^3", "package_longDescription^1"];
 const OPTION_PHRASE_FIELDS: [&str; 1] = ["option_description^3"];
 
+/// Namespaces that hold a module's own options. An option such as
+/// `services.agorakit.nginx` also ends in the query word but only integrates it.
+const OPTION_NAMESPACES: [&str; 13] = [
+    "services",
+    "programs",
+    "networking",
+    "hardware",
+    "boot",
+    "security",
+    "virtualisation",
+    "environment",
+    "systemd",
+    "fonts",
+    "nix",
+    "users",
+    "xdg",
+];
+
 /// `rank_feature` popularity signals, packages only: (field, saturation pivot).
 const PACKAGE_POPULARITY: [(&str, f64); 2] = [("package_repology_repos", 20.0), ("package_dep_count", 1000.0)];
 
@@ -93,6 +111,22 @@ fn should_clauses(
     clauses
 }
 
+/// Rank `services.nginx.*` above options of other modules that merely end in
+/// `nginx`. Without this both score alike and the module drops out of the window.
+fn option_should_clauses(words: &[String]) -> Vec<Value> {
+    let [token] = words else { return Vec::new() };
+    let module = |path: String, boost: f64| {
+        [
+            json!({"term": {"option_name": {"value": format!("{path}.enable"), "boost": boost}}}),
+            json!({"prefix": {"option_name": {"value": format!("{path}."), "boost": 30.0, "case_insensitive": true}}}),
+        ]
+    };
+    if token.contains('.') {
+        return module(token.clone(), 40.0).into();
+    }
+    OPTION_NAMESPACES.iter().flat_map(|namespace| module(format!("{namespace}.{token}"), 60.0)).collect()
+}
+
 /// Build the ES query mirroring the search.nixos.org frontend:
 /// `bool(filter=type, must=dis_max(multi_match + wildcards), should=boosts)`.
 /// The query is lower-cased because the `whitespace` analyzer does not fold case.
@@ -116,11 +150,15 @@ fn build_search_query(
         }
     })];
     queries.extend(wildcard_clauses(&words, main_field));
+    let mut should = should_clauses(&words, main_field, phrase_fields, popularity);
+    if type_term == "option" {
+        should.extend(option_should_clauses(&words));
+    }
     json!({
         "bool": {
             "filter": [{"term": {"type": type_term}}],
             "must": [{"dis_max": {"tie_breaker": 0.7, "queries": queries}}],
-            "should": should_clauses(&words, main_field, phrase_fields, popularity)
+            "should": should
         }
     })
 }
@@ -168,17 +206,19 @@ pub async fn search_nixos(app: &App, query: &str, search_type: &str, limit: i64,
         // `rg` is provided by `ripgrep`, whose attr name shares nothing with the
         // query, so programs anchors on package_programs and skips the
         // attr-name-length rescore.
-        "programs" => (
-            build_search_query(
+        "programs" => {
+            let mut es = build_search_query(
                 query,
                 "package",
                 &PACKAGE_SEARCH_FIELDS,
                 "package_programs",
                 &PACKAGE_PHRASE_FIELDS,
                 &[],
-            ),
-            None,
-        ),
+            );
+            es["bool"]["filter"] =
+                json!([{"term": {"type": "package"}}, {"term": {"package_programs": query_words(query).concat()}}]);
+            (es, None)
+        }
         _ => (
             build_search_query(
                 query,
@@ -235,7 +275,10 @@ fn render_search(hits: &[Value], query: &str, search_type: &str) -> String {
                 shown += 1;
             }
             _ => {
-                let pkg_name = str_of(src, "package_pname");
+                let pkg_name = match str_of(src, "package_attr_name") {
+                    "" => str_of(src, "package_pname"),
+                    attr_name => attr_name,
+                };
                 let query_lower = query.to_lowercase();
                 for program in strings(src.get("package_programs")) {
                     if program.to_lowercase() == query_lower {
@@ -456,6 +499,16 @@ mod tests {
         let one = should_clauses(&["a".to_owned()], "f", &[], &[]);
         let two = should_clauses(&["a".to_owned(), "b".to_owned()], "f", &[], &[]);
         assert_eq!((one.len(), two.len()), (2, 3));
+    }
+
+    #[test]
+    fn option_boosts_favor_the_module_namespace() {
+        let boosted = |query: &str| Value::from(option_should_clauses(&query_words(query))).to_string();
+        let single = boosted("nginx");
+        assert!(single.contains(r#""services.nginx.enable""#) && single.contains(r#""services.nginx.""#), "{single}");
+        let path = boosted("services.nginx");
+        assert!(path.contains(r#""services.nginx.enable""#) && !path.contains("services.services"), "{path}");
+        assert_eq!(boosted("reverse proxy"), "[]");
     }
 
     #[test]

@@ -13,6 +13,7 @@ Common intents → calls (copy the JSON shape exactly):
 "is package X in channel Y?"         → nix {"action":"info","query":"X","channel":"Y"}
 "which channels are available?"      → nix {"action":"channels"}
 "search NixOS options for X"         → nix {"action":"search","query":"X","type":"options"}
+"option X at my locked nixpkgs"       → nix {"action":"info","source":"pinned","type":"option","query":"X","system":"x86_64-linux"}
 "home-manager option for X"          → nix {"action":"search","source":"home-manager","query":"X"}
 "NVF option for X"                   → nix {"action":"search","source":"nvf","query":"X"}
 "does X have a binary cache?"        → nix {"action":"cache","query":"X"}

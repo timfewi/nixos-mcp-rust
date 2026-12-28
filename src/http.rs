@@ -4,7 +4,7 @@
 //! reported with the same wording as `requests`' `raise_for_status`.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode};
 use serde_json::Value;
@@ -13,6 +13,9 @@ use webpki_root_certs::TLS_SERVER_ROOT_CERTS;
 use crate::config::{MAX_RESPONSE_BYTES, NIXOS_AUTH, USER_AGENT};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pauses before repeating a request a gateway answered with 502, 503 or 504.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(600)];
 
 #[derive(Debug, Clone)]
 pub enum FetchError {
@@ -133,8 +136,13 @@ impl Http {
         timeout_secs: u64,
         cap: usize,
     ) -> Result<Option<Response>, FetchError> {
-        let response = read_body(builder, timeout_secs, cap).await?;
+        let response = retry(builder, timeout_secs, cap).await?;
         Ok((response.body.len() <= cap).then_some(response))
+    }
+
+    /// Like [`Http::send`] without retries, for probes whose failure has a fallback.
+    pub async fn send_once(&self, builder: RequestBuilder, timeout_secs: u64) -> Result<Response, FetchError> {
+        read_body(builder, Duration::from_secs(timeout_secs), MAX_RESPONSE_BYTES).await
     }
 
     /// Read at most `cap + 1` bytes, so the caller can tell a body of exactly
@@ -145,12 +153,29 @@ impl Http {
         timeout_secs: u64,
         cap: usize,
     ) -> Result<Response, FetchError> {
-        read_body(builder, timeout_secs, cap).await
+        retry(builder, timeout_secs, cap).await
     }
 }
 
-async fn read_body(builder: RequestBuilder, timeout_secs: u64, cap: usize) -> Result<Response, FetchError> {
-    let mut response = builder.timeout(Duration::from_secs(timeout_secs)).send().await?;
+/// Repeat a request while a gateway reports a transient failure. All attempts
+/// share one deadline, so a retry never extends the caller's timeout. Timeouts
+/// and connection failures are final.
+async fn retry(builder: RequestBuilder, timeout_secs: u64, cap: usize) -> Result<Response, FetchError> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    for delay in RETRY_DELAYS {
+        let Some(attempt) = builder.try_clone() else { break };
+        let response = read_body(attempt, deadline.saturating_duration_since(Instant::now()), cap).await?;
+        let transient = matches!(response.status(), 502..=504);
+        if !transient || deadline.saturating_duration_since(Instant::now()) <= delay {
+            return Ok(response);
+        }
+        tokio::time::sleep(delay).await;
+    }
+    read_body(builder, deadline.saturating_duration_since(Instant::now()), cap).await
+}
+
+async fn read_body(builder: RequestBuilder, timeout: Duration, cap: usize) -> Result<Response, FetchError> {
+    let mut response = builder.timeout(timeout).send().await?;
     let status = response.status();
     let url = response.url().to_string();
     let mut body = Vec::new();

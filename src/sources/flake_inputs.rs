@@ -367,7 +367,9 @@ fn is_full_revision(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn pinned_expression(locked: &Value, attr: &str, system: &str) -> ToolResult {
+/// Call a Nix function with a locked source, an attribute path and a system.
+/// Every value reaches Nix as JSON data, never as syntax.
+pub(super) fn pinned_call(function: &str, locked: &Value, attr_path: &[&str], system: &str) -> ToolResult {
     let unsupported = || error("Expected a locked nixpkgs-compatible source with an immutable pin", "FLAKE_ERROR");
     let mut fetch_attrs = locked.as_object().cloned().ok_or_else(unsupported)?;
     let kind = str_of(locked, "type");
@@ -388,6 +390,19 @@ fn pinned_expression(locked: &Value, attr: &str, system: &str) -> ToolResult {
         }
         _ => String::new(),
     };
+    if !system.contains('-') || !system.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(error(
+            "System required for source=pinned (e.g., x86_64-linux or aarch64-darwin)",
+            "INVALID_FORMAT",
+        ));
+    }
+    let args = json!({"locked": fetch_attrs, "directory": directory, "attrPath": attr_path, "system": system});
+    let args = Value::String(args.to_string()).to_string().replace("${", "\\${");
+    Ok(format!("({function}) (builtins.fromJSON {args})"))
+}
+
+fn package_expression(locked: &Value, attr: &str, system: &str) -> ToolResult {
     let attr_path: Vec<&str> = attr.split('.').collect();
     if attr_path.iter().any(|part| part.is_empty()) {
         return Err(error(
@@ -395,17 +410,15 @@ fn pinned_expression(locked: &Value, attr: &str, system: &str) -> ToolResult {
             "INVALID_FORMAT",
         ));
     }
-    if !system.contains('-') || !system.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(error("System required for pinned info (e.g., x86_64-linux or aarch64-darwin)", "INVALID_FORMAT"));
-    }
-    let args = json!({"locked": fetch_attrs, "directory": directory, "attrPath": attr_path, "system": system});
-    let args = Value::String(args.to_string()).to_string().replace("${", "\\${");
-    Ok(format!("({PINNED_PACKAGE}) (builtins.fromJSON {args})"))
+    pinned_call(PINNED_PACKAGE, locked, &attr_path, system)
 }
 
-/// Evaluate an exact package attribute from a nixpkgs-compatible locked input.
-pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str) -> ToolResult {
+/// Read the pin of an input and evaluate the expression built from it.
+pub(super) async fn eval_pinned(
+    flake_dir: &str,
+    input: &str,
+    expression: impl FnOnce(&Value) -> ToolResult,
+) -> Result<(Value, Value), ToolError> {
     let lock = load_lock(flake_dir).await?;
     let Some((_, node)) = lock.lookup(input) else {
         return Err(error(format!("Input '{input}' could not be resolved in flake.lock"), "NOT_FOUND"));
@@ -413,7 +426,7 @@ pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str)
     let Some(locked) = &node.locked else {
         return Err(error(format!("Input '{input}' has no locked source in flake.lock"), "FLAKE_ERROR"));
     };
-    let expression = pinned_expression(locked, attr, system)?;
+    let expression = expression(locked)?;
     let output = run_nix(
         &[
             "eval",
@@ -434,15 +447,21 @@ pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str)
             error(format!("Could not evaluate pinned nixpkgs input '{input}': {}", strip(&stderr)), "FLAKE_ERROR")
         }
     })?;
-    let data: Value = serde_json::from_str(&output)
-        .map_err(|failure| error(format!("Invalid package data from nix eval: {failure}"), "FLAKE_ERROR"))?;
+    let data = serde_json::from_str(&output)
+        .map_err(|failure| error(format!("Invalid data from nix eval: {failure}"), "FLAKE_ERROR"))?;
+    Ok((data, locked.clone()))
+}
+
+/// Evaluate an exact package attribute from a nixpkgs-compatible locked input.
+pub async fn pinned_info(flake_dir: &str, input: &str, attr: &str, system: &str) -> ToolResult {
+    let (data, locked) = eval_pinned(flake_dir, input, |locked| package_expression(locked, attr, system)).await?;
     if data.is_null() {
         return Err(error(format!("Attribute '{attr}' not found in pinned input '{input}' for {system}"), "NOT_FOUND"));
     }
     if data.get("isPackage").and_then(Value::as_bool) != Some(true) {
         return Err(error(format!("Attribute '{attr}' in pinned input '{input}' is not a package"), "NOT_FOUND"));
     }
-    Ok(format_pinned_package(&data, locked, attr, input, system))
+    Ok(format_pinned_package(&data, &locked, attr, input, system))
 }
 
 fn format_pinned_package(data: &Value, locked: &Value, attr: &str, input: &str, system: &str) -> String {
@@ -624,7 +643,7 @@ async fn with_input_path(
 mod tests {
     use super::{
         FlakeArchive, FlakeArchiveCache, LockFile, flatten_inputs, format_lock_input, format_pinned_package, ls_target,
-        missing_input, pinned_expression,
+        missing_input, package_expression,
     };
     use crate::text::str_of;
     use crate::tool_error::{ToolError, error};
@@ -770,12 +789,12 @@ mod tests {
         let lock = lock_fixture()?;
         let (_, node) = lock.lookup("alias").ok_or("missing alias")?;
         let locked = node.locked.as_ref().ok_or("missing alias pin")?;
-        let expression = pinned_expression(locked, "python3Packages.${literal}", "aarch64-linux")?;
+        let expression = package_expression(locked, "python3Packages.${literal}", "aarch64-linux")?;
         assert!(expression.contains(r#"\"attrPath\":[\"python3Packages\",\"\${literal}\"]"#));
         assert!(expression.contains(&"7".repeat(40)));
         assert!(expression.contains(r#"\"system\":\"aarch64-linux\""#));
-        assert!(pinned_expression(locked, "python3Packages.", "aarch64-linux").is_err());
-        assert!(pinned_expression(&json!({"type": "github", "ref": "master"}), "hello", "x86_64-linux").is_err());
+        assert!(package_expression(locked, "python3Packages.", "aarch64-linux").is_err());
+        assert!(package_expression(&json!({"type": "github", "ref": "master"}), "hello", "x86_64-linux").is_err());
         Ok(())
     }
 
