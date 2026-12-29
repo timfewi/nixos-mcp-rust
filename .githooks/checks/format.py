@@ -23,7 +23,7 @@ def commands(language: str, check: bool, files: list[str]) -> list[list[str]]:
             )
         if suffix == ".nix":
             group = "nix"
-        elif suffix in {".sh", ".bash"} or path.name == ".just-shell":
+        elif suffix in {".sh", ".bash"} or path.name == "just-shell":
             group = "shell"
         elif path.name in {"Justfile", "justfile", ".justfile"}:
             group = "just"

@@ -6,7 +6,7 @@ in
   devenv.latestVersion = "2.4.0";
 
   packages = [
-    inputs.project-check.packages.${system}.project-check
+    inputs.checkflow.packages.${system}.checkflow
     pkgs.age
     pkgs.aws-lc
     pkgs.bashInteractive
@@ -17,7 +17,6 @@ in
     pkgs.coreutils
     pkgs.deadnix
     pkgs.git
-    pkgs.husky
     pkgs.jq
     pkgs.just
     pkgs.nix

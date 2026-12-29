@@ -12,7 +12,7 @@ text. [Entry point](../src/main.rs) · [MCP handlers](../src/server.rs) · [HTTP
 Cargo builds the server. The package flake exposes it as an app, a package and
 an overlay. The Linux development shell supplies the Rust toolchain and the
 checks invoked by CI and the pre-commit hook. [Package](../flake.nix) ·
-[Development shell](../devenv.nix) · [Checks](../.project-checks.json) · [Recipes](../Justfile)
+[Development shell](../devenv.nix) · [Checks](../.githooks/checks/config.json) · [Recipes](../Justfile)
 
 Fixtures cover the source parsers offline. A weekly workflow queries the real
 services and lists changes in the Python original that are not reviewed yet.
