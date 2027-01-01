@@ -23,7 +23,7 @@ jobs:
         with:
           extra_nix_config: experimental-features = nix-command flakes
 
-      - name: Run the scaffold checks
+      - name: Check formatting, Nix sources and Rust lints
         if: matrix.runner == 'ubuntu-latest'
         run: nix shell --inputs-from . nixpkgs#devenv --command devenv --no-tui shell -- just check
 

@@ -1,0 +1,54 @@
+target mcp-nixos {
+    rule "rust-program"
+    profile "release"
+    entry "src/main.rs"
+    inputs [
+        "Cargo.lock",
+        "Cargo.toml",
+        "flake.lock",
+        "flake.nix",
+        "src/caches.rs",
+        "src/config.rs",
+        "src/html.rs",
+        "src/http.rs",
+        "src/instructions.md",
+        test "src/lib.rs",
+        "src/main.rs",
+        "src/nix_schema.json",
+        "src/nix_tool.md",
+        "src/nix_versions_schema.json",
+        "src/server.rs",
+        "src/sources/base.rs",
+        "src/sources/flake_inputs.rs",
+        "src/sources/flakehub.rs",
+        "src/sources/flakes.rs",
+        "src/sources/locate.rs",
+        "src/sources/mod.rs",
+        "src/sources/module_options.rs",
+        "src/sources/nixdev.rs",
+        "src/sources/nixhub.rs",
+        "src/sources/nixos.rs",
+        "src/sources/nixvim.rs",
+        "src/sources/noogle.rs",
+        "src/sources/nur.rs",
+        "src/sources/nvf.rs",
+        "src/sources/options.rs",
+        "src/sources/pinned_options.nix",
+        "src/sources/pinned_options.rs",
+        "src/sources/store.rs",
+        "src/sources/wiki.rs",
+        "src/text.rs",
+        "src/tool_error.rs",
+        test "tests/channels.rs",
+        "tests/common/mod.rs",
+        test "tests/module_options.rs",
+        test "tests/nur.rs",
+        test "tests/protocol.rs",
+        test "tests/sources.rs",
+    ]
+    outputs ["build/mcp-nixos"]
+    needs []
+}
+
+// These tests contact public services and run separately with `just live`.
+excluded ["tests/live.rs"]

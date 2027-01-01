@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-nixos"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "caseless",
  "ego-tree",

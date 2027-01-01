@@ -34,32 +34,10 @@
         "type": "github"
       }
     },
-    "checkflow": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1798516033,
-        "narHash": "sha256-XQ0dkyTsTLhOiR7KLHQmgyFup1cmCIVNDZol5cghnXk=",
-        "owner": "timfewi",
-        "repo": "checkflow",
-        "rev": "e6beca1076edafe68039614d8d2fc90bb5ad9116",
-        "type": "github"
-      },
-      "original": {
-        "owner": "timfewi",
-        "ref": "main",
-        "repo": "checkflow",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "devenv": "devenv",
-        "nixpkgs": "nixpkgs",
-        "checkflow": "checkflow"
+        "nixpkgs": "nixpkgs"
       }
     }
   },

@@ -1,5 +1,11 @@
 # Release notes
 
+## 3.2.1
+
+- Run the repository checks directly with `just check` and `just verify`.
+  The checks no longer require a Git hook or a separate check runner.
+- Build the server and run the offline tests with `just sangulum` on Linux.
+
 ## 3.2.0
 
 Ports the fixes of the original server up to v3.2.2. The Agent Skills it serves over MCP

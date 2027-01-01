@@ -1,37 +1,43 @@
-set shell := ["bash", ".githooks/just-shell"]
+set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
 # Show available recipes.
 default:
     @just --list
 
-# Refresh the local Tabula table and open it in a browser.
-tabula-view:
-    @nix run github:timfewi/tabula-repo/a939a9236bc9de28c3ebd30f216f37fbe70f5c7d -- view . --open
-
-# Install Git hooks after reviewing existing configuration.
-hooks:
-    @python3 .githooks/setup.py
-
-# Run declared fast checks; accepts checkflow options such as --json.
-lint *args:
-    @checkflow fast "$@"
-
-# Run the declared full gate; accepts checkflow options such as --json.
-verify *args:
-    @checkflow full "$@"
+alias lint := check
 
 # Format supported repository files using pinned tools.
 fmt:
-    @python3 .githooks/checks/format.py write rust
+    @cargo fmt --all
+    @nixfmt devenv.nix flake.nix src/sources/*.nix
+    @shfmt -ln bash -i 2 -w .upstream-changes.sh
+    @just --unstable --fmt
+    @biome format --write .
 
 # Check formatting without changing files.
 fmt-check:
-    @python3 .githooks/checks/format.py check rust
+    @cargo fmt --all -- --check
+    @nixfmt --check devenv.nix flake.nix src/sources/*.nix
+    @shfmt -ln bash -i 2 -d .upstream-changes.sh
+    @just --unstable --fmt --check
+    @biome format .
 
-# Alias for the declared fast gate.
-check *args:
-    @checkflow fast "$@"
+# Check formatting, Nix sources and all Rust targets.
+check: fmt-check
+    @statix check .
+    @deadnix --fail .
+    @cargo clippy --locked --all-targets -- -D warnings
+
+# Run the checks and tests, evaluate the flake and build the package.
+verify: check
+    @cargo test --locked --all-targets
+    @nix flake check --no-build --all-systems --no-write-lock-file
+    @nix build --no-link --no-write-lock-file .#mcp-nixos
+
+# Build and test the server using Sangulum and the locked Cargo dependencies.
+sangulum *args:
+    @nix develop --no-write-lock-file .#sangulum -c sangulum verify mcp-nixos "$@"
 
 # Run the application; forwards arguments to the binary.
 start *args:

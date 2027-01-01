@@ -16,6 +16,3 @@
 *.log
 .DS_Store
 /secrets.enc.yaml
-/.tabula/state.json
-/.tabula/index.html
-__pycache__/

@@ -21,9 +21,9 @@ that the server launches.
 }
 ```
 
-To install with Cargo on Linux or macOS, use the command below. Point your client
-at `mcp-nixos` on its PATH with an empty argument list. Building from source
-requires a Rust toolchain, a C compiler, CMake and Perl.
+To install without Nix on Linux or macOS, use Cargo. Building from source requires
+Rust 1.90 or later, a C compiler, CMake and Perl. Point your client at `mcp-nixos`
+on its PATH with an empty argument list.
 
 ```sh
 cargo install --locked --git https://github.com/timfewi/nixos-mcp-rust
@@ -63,21 +63,36 @@ or omit `type`. For file reads, omit `limit` for up to 500 lines; an explicit
 
 ## Development
 
-On Linux, enter the pinned Rust development environment and run the project checks.
-Use `just hooks` once per clone to install the pre-commit check.
+From a clone, build and test with Cargo alone using the prerequisites above.
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo run --locked -- --version
+```
+
+On Linux with Nix and devenv 2.4 or later, use the pinned development environment
+for formatting, Nix checks and Clippy.
 
 ```sh
 devenv shell
-just fmt-check
 just check
 just test
 just start --version
 ```
 
-`just check` runs the fast scaffold checks, including Clippy. `just verify` also builds
-the release package and runs the test suite. Tests use local upstream fixtures and
+`just verify` also runs the test suite, evaluates the flake for all supported systems
+and builds the release package. Tests use local upstream fixtures and
 exercise both MCP revisions over stdio. Run `just start` to serve a client until stdin
 closes. Connect to this checkout with the [local MCP configuration](.mcp.json).
+
+On x86-64 Linux with Nix, Just and [Sangulum Build](https://github.com/timfewi/sangulum.build)
+installed, run `just sangulum` to build the release binary and run the offline suite.
+The dedicated `nix develop .#sangulum` shell supplies Cargo 1.100, the locked crates
+and the same AWS-LC shared library as the Nix package. Use `just sangulum --stats`
+to check build reuse. The tests run on every request.
+To keep the executable, use `just sangulum --keep-outputs local` with a fresh name.
+Sangulum saves it under `outputs/local/build/mcp-nixos` in its state directory.
 
 The fixtures cannot notice that a website changed its format. `just live` queries the
 real services and fails when a source returns too little. This project shares no code

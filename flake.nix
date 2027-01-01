@@ -70,6 +70,22 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          inherit (self.packages.${system}.mcp-nixos) cargoDeps;
+          inherit (pkgs.rustPackages_1_100) cargo rustc;
+          awsLc = pkgs.symlinkJoin {
+            name = "aws-lc";
+            paths = [
+              pkgs.aws-lc.dev
+              pkgs.aws-lc
+            ];
+          };
+          offlineCargo = pkgs.writeShellScriptBin "cargo" ''
+            export AWS_LC_SYS_SYSTEM_DIR=${awsLc}
+            export NIX_LDFLAGS="-rpath ${pkgs.aws-lc}/lib"
+            exec ${cargo}/bin/cargo "$@" \
+              --config 'source.crates-io.replace-with="vendored-sources"' \
+              --config 'source.vendored-sources.directory="${cargoDeps}"'
+          '';
         in
         {
           default = pkgs.mkShell {
@@ -79,6 +95,17 @@
               clippy
               rust-analyzer
               rustfmt
+            ];
+          };
+        }
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          sangulum = pkgs.mkShellNoCC {
+            SANGULUM_RUST_V1_PATH = lib.makeBinPath [
+              offlineCargo
+              rustc
+              pkgs.findutils
+              pkgs.gnugrep
+              pkgs.gnused
             ];
           };
         }

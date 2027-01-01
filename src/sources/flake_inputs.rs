@@ -652,18 +652,26 @@ mod tests {
         collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
-        sync::Arc,
-        time::SystemTime,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
-            let path = std::env::temp_dir().join(format!("mcp-nixos-archive-{}-{stamp}", std::process::id()));
-            fs::create_dir(&path)?;
-            let scratch = Self(path);
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let scratch = loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("mcp-nixos-archive-{}-{id}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => break Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
             fs::write(scratch.0.join("flake.nix"), "{ outputs = _: {}; }")?;
             Ok(scratch)
         }
